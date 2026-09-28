@@ -4239,6 +4239,9 @@ const harborCraft = installHarborCraft({
   physHooks: harborPhysics.physHooks,
   physCrates: harborPhysics.physCrates,
   crateInBasinXZ: harborPhysics.crateInBasinXZ,
+  crateWearMat: harborPhysics.crateWearMat,
+  stampHarborCrateUVs: harborPhysics.stampHarborCrateUVs,
+  CRATE_FACE_ROW: harborPhysics.CRATE_FACE_ROW,
 });
 
 // Street clutter — shared photo atlas, props only. Anchored to the live
