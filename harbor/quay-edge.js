@@ -10,12 +10,14 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { hash01 } from './kit/scatter.js';
 import { buildInstances } from './kit/instances.js';
-import { getMaterial, bindKitProgram } from './kit/materials.js';
+import { getMaterial, bindKitProgram, setKitCols } from './kit/materials.js';
 import { createLod } from './kit/lod.js';
 import { takeBudget, resolveProfile } from './kit/budgets.js';
 
 const DEG2 = 2 * Math.PI / 180;
 const DEG15 = 1.5 * Math.PI / 180;
+const ATLAS_COLS = 5;
+const TILE = { plank: 0.05, pile: 0.25, rubber: 0.45, rope: 0.65, stone: 0.85 };
 const STATIONS = [-10, -6, -2, 2, 6, 10];
 const BOAT_BASE = { 'quay-skiff': -6, 'harbor-launch': 6, 'basin-tender': -2 };
 
@@ -155,13 +157,14 @@ function bindStone(mat) {
   bindKitProgram(mat);
 }
 
-function stampAKit(geo, wear) {
+function stampAKit(geo, wear, atlas) {
   const n = geo.getAttribute('position').count;
   const arr = new Float32Array(n * 4);
+  const tile = atlas == null ? 0 : atlas;
   for (let i = 0; i < n; i++) {
-    arr[i * 4] = 0;
+    arr[i * 4] = tile;
     arr[i * 4 + 1] = wear;
-    arr[i * 4 + 2] = 0.04;
+    arr[i * 4 + 2] = 0.02;
     arr[i * 4 + 3] = 0.5;
   }
   geo.setAttribute('aKit', new THREE.BufferAttribute(arr, 4));
@@ -180,61 +183,83 @@ function kitIsOn() {
   return q !== '0' && q !== 'off';
 }
 
-const lineMaterial = new THREE.MeshStandardMaterial({
-  color: 0xe2c39a,
-  roughness: 0.72,
-  metalness: 0.04,
-  emissive: 0x8a6240,
-  emissiveIntensity: 0.45,
-  side: THREE.DoubleSide,
-});
+const TUBE_SIDES = 8;
+const TUBE_SEGS = 16;
+const TUBE_R = 0.016;
+const tubeT = new THREE.Vector3();
+const tubeS = new THREE.Vector3();
+const tubeB = new THREE.Vector3();
+const tubeUp = new THREE.Vector3(0, 1, 0);
+const tubeAlt = new THREE.Vector3(1, 0, 0);
 
-function makeRibbon() {
-  const segments = 16;
+function makeTube(material) {
+  const rings = TUBE_SEGS + 1;
   const geo = new THREE.BufferGeometry();
-  const pos = new Float32Array((segments + 1) * 2 * 3);
-  const nrm = new Float32Array((segments + 1) * 2 * 3);
+  const pos = new Float32Array(rings * TUBE_SIDES * 3);
+  const nrm = new Float32Array(rings * TUBE_SIDES * 3);
+  const uv = new Float32Array(rings * TUBE_SIDES * 2);
   const idx = [];
-  for (let i = 0; i <= segments; i++) {
-    nrm[i * 6 + 1] = 1;
-    nrm[i * 6 + 4] = 1;
+  for (let i = 0; i < rings; i++) {
+    const v = (i / TUBE_SEGS) * 5;
+    for (let s = 0; s < TUBE_SIDES; s++) {
+      const o = i * TUBE_SIDES + s;
+      uv[o * 2] = s / TUBE_SIDES;
+      uv[o * 2 + 1] = v + s * 0.18;
+    }
   }
-  for (let i = 0; i < segments; i++) {
-    const a = i * 2;
-    idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+  for (let i = 0; i < TUBE_SEGS; i++) {
+    for (let s = 0; s < TUBE_SIDES; s++) {
+      const a = i * TUBE_SIDES + s;
+      const b = i * TUBE_SIDES + (s + 1) % TUBE_SIDES;
+      const c = (i + 1) * TUBE_SIDES + s;
+      const d = (i + 1) * TUBE_SIDES + (s + 1) % TUBE_SIDES;
+      idx.push(a, c, b, b, c, d);
+    }
   }
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   geo.getAttribute('position').setUsage(THREE.DynamicDrawUsage);
   geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  geo.getAttribute('normal').setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
   geo.setIndex(idx);
-  const mesh = new THREE.Mesh(geo, lineMaterial);
+  stampAKit(geo, 0.25, TILE.rope);
+  const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
   mesh.name = 'quay-line';
   return mesh;
 }
 
-function writeRibbon(mesh, points) {
-  const attr = mesh.geometry.getAttribute('position');
-  const arr = attr.array;
-  const half = 0.02;
-  for (let i = 0; i < points.length; i++) {
+function writeTube(mesh, points) {
+  const pos = mesh.geometry.getAttribute('position');
+  const nrm = mesh.geometry.getAttribute('normal');
+  const pa = pos.array;
+  const na = nrm.array;
+  const n = points.length;
+  for (let i = 0; i < n; i++) {
     const p = points[i];
     const prev = points[Math.max(0, i - 1)];
-    const next = points[Math.min(points.length - 1, i + 1)];
-    lateral.set(next.x - prev.x, 0, next.z - prev.z);
-    if (lateral.lengthSq() < 1e-8) lateral.set(1, 0, 0);
-    else lateral.normalize();
-    const px = -lateral.z * half;
-    const pz = lateral.x * half;
-    const o = i * 6;
-    arr[o] = p.x + px;
-    arr[o + 1] = p.y + 0.035;
-    arr[o + 2] = p.z + pz;
-    arr[o + 3] = p.x - px;
-    arr[o + 4] = p.y - 0.01;
-    arr[o + 5] = p.z - pz;
+    const next = points[Math.min(n - 1, i + 1)];
+    tubeT.set(next.x - prev.x, next.y - prev.y, next.z - prev.z);
+    if (tubeT.lengthSq() < 1e-8) tubeT.set(0, 1, 0);
+    else tubeT.normalize();
+    const up = Math.abs(tubeT.y) > 0.92 ? tubeAlt : tubeUp;
+    tubeS.crossVectors(up, tubeT).normalize();
+    tubeB.crossVectors(tubeT, tubeS).normalize();
+    for (let s = 0; s < TUBE_SIDES; s++) {
+      const ang = (s / TUBE_SIDES) * Math.PI * 2;
+      const c = Math.cos(ang);
+      const sn = Math.sin(ang);
+      const o = (i * TUBE_SIDES + s) * 3;
+      pa[o] = p.x + (tubeS.x * c + tubeB.x * sn) * TUBE_R;
+      pa[o + 1] = p.y + (tubeS.y * c + tubeB.y * sn) * TUBE_R;
+      pa[o + 2] = p.z + (tubeS.z * c + tubeB.z * sn) * TUBE_R;
+      na[o] = tubeS.x * c + tubeB.x * sn;
+      na[o + 1] = tubeS.y * c + tubeB.y * sn;
+      na[o + 2] = tubeS.z * c + tubeB.z * sn;
+    }
   }
-  attr.needsUpdate = true;
+  pos.needsUpdate = true;
+  nrm.needsUpdate = true;
 }
 
 function sampleDrop(a, b, sway) {
@@ -294,7 +319,7 @@ function sagAbove(a, b, floorY) {
 
 export function installQuayEdge(deps) {
   const {
-    scene, camera, waterMat, SEAWALL_Z, faceTop, faceBottom, WATER_Y, freezeMotion,
+    renderer, scene, camera, waterMat, SEAWALL_Z, faceTop, faceBottom, WATER_Y, freezeMotion,
     seawallFace, seawallCap, setEdgeHardwareVisible,
   } = deps;
   const profile = resolveProfile();
@@ -324,29 +349,43 @@ export function installQuayEdge(deps) {
     color: 0x5a5048, roughness: 0.5, metalness: 0.38,
     emissive: 0x24160e, emissiveIntensity: 0.28,
   }, chipBody);
-  const wood = detailMaterial({
-    color: 0xb87a48, roughness: 0.76, metalness: 0.02,
-    emissive: 0x3a2414, emissiveIntensity: 0.12,
-  }, /* glsl */`
-    float stripe = sin(vDetailUv.x * 70.0 + dNoise(vDetailUv * vec2(2.0, 10.0)) * 8.0);
-    diffuseColor.rgb *= mix(0.32, 1.55, stripe * 0.5 + 0.5);
-    diffuseColor.rgb *= mix(0.82, 1.05, dNoise(vDetailUv * vec2(8.0, 2.0)));
-  `);
-  const slime = detailMaterial({
-    color: 0xffffff, roughness: 0.9, metalness: 0.0,
-    emissive: 0xffffff, emissiveIntensity: 0.4,
-  }, /* glsl */`
-    float barn = step(0.86, vDetailUv.y) * step(0.4, dNoise(vDetailUv * vec2(28.0, 6.0)));
-    vec3 slimeCol = mix(vec3(0.07, 0.2, 0.11), vec3(0.9, 0.86, 0.74), barn);
-    diffuseColor.rgb *= slimeCol;
-  `);
-  const rubber = detailMaterial({
-    color: 0x2a3038, roughness: 0.55, metalness: 0.12,
-    emissive: 0x12161c, emissiveIntensity: 0.15,
-  }, /* glsl */`
-    float scuff = smoothstep(0.8, 0.92, dNoise(vDetailUv * vec2(11.0, 7.0)));
-    diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(2.6, 2.5, 2.4), scuff);
-  `);
+  const atlas = new THREE.Texture();
+  atlas.colorSpace = THREE.SRGBColorSpace;
+  atlas.wrapS = THREE.ClampToEdgeWrapping;
+  atlas.wrapT = THREE.RepeatWrapping;
+  atlas.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+  const atlasImg = new Image();
+  atlasImg.onload = () => {
+    let source = atlasImg;
+    if (profile === 'phone' && atlasImg.width > 512) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 512;
+      canvas.height = 512;
+      canvas.getContext('2d').drawImage(atlasImg, 0, 0, 512, 512);
+      source = canvas;
+    }
+    atlas.image = source;
+    atlas.needsUpdate = true;
+  };
+  atlasImg.src = new URL('./assets/quay-edge-atlas.png', import.meta.url).href;
+  function atlasMaterial(roughness, metalness, emissiveIntensity) {
+    const mat = new THREE.MeshStandardMaterial({
+      map: atlas,
+      color: 0xffffff,
+      roughness,
+      metalness,
+      emissive: 0xffffff,
+      emissiveMap: atlas,
+      emissiveIntensity,
+    });
+    bindKitProgram(mat);
+    setKitCols(mat, ATLAS_COLS);
+    return mat;
+  }
+  const wood = atlasMaterial(0.84, 0.02, 0.22);
+  const rubber = atlasMaterial(0.55, 0.08, 0.16);
+  const ropeMat = atlasMaterial(0.78, 0.02, 0.2);
+  const stone = atlasMaterial(0.82, 0.04, 0.34);
 
   const pileGeo = new THREE.CylinderGeometry(0.075, 0.095, 1.85, 12);
   const pileTop = faceTop - 0.05;
@@ -365,7 +404,8 @@ export function installQuayEdge(deps) {
       tiltX: (hash01(x, 3.3) - 0.5) * 2 * DEG15,
       tiltZ: (hash01(x, 5.5) - 0.5) * 2 * DEG15,
       scale3: [rad, ht, rad],
-      tint: [0.7 + warm * 0.55, 0.58 + hash01(x, 2.9) * 0.35, 0.42 + hash01(x, 3.4) * 0.22],
+      tint: [0.74 + warm * 0.12, 0.76 + warm * 0.1, 0.78 + warm * 0.08],
+      atlas: TILE.pile,
       seed: hash01(x, 9.1),
     });
   }
@@ -377,23 +417,6 @@ export function installQuayEdge(deps) {
     name: 'quay-piling',
     size: 'large',
     shadows: true,
-  }));
-
-  const slimeGeo = new THREE.CylinderGeometry(0.122, 0.116, 0.28, 12);
-  const grime = keptPiles.map((p) => ({
-    x: p.x, y: WATER_Y + 0.02, z: p.z,
-    yaw: p.yaw,
-    scale3: [p.scale3[0], 1, p.scale3[2]],
-    tint: [1, 1, 1],
-    wear: 0.15,
-    seed: p.seed,
-  }));
-  addBuilt(root, lod, buildInstances({
-    geometry: slimeGeo,
-    material: slime,
-    items: grime,
-    name: 'quay-grime',
-    size: 'small',
   }));
 
   const discGeo = new THREE.CircleGeometry(0.16, 10);
@@ -463,7 +486,8 @@ export function installQuayEdge(deps) {
       x, y: 0.34, z: fenderZ,
       yaw: yaw2(x, 11.1),
       scale3: [sx, sy, 0.82 + hash01(x, 5.1) * 0.12],
-      tint: [wear, wear * 0.98, wear * 0.94],
+      tint: [0.82 + wear * 0.08, 0.82 + wear * 0.08, 0.84 + wear * 0.06],
+      atlas: TILE.rubber,
       seed: hash01(x, 8.4),
     });
   }
@@ -483,13 +507,14 @@ export function installQuayEdge(deps) {
       x: f.x, y: top, z: f.z - 0.02,
       yaw: 0,
       scale3: [1, Math.max(0.08, copeY - top), 1],
-      tint: [0.75, 0.78, 0.82],
+      tint: [0.9, 0.88, 0.8],
+      atlas: TILE.rope,
       seed: f.seed,
     };
   });
   addBuilt(root, lod, buildInstances({
     geometry: hangerGeo,
-    material: steel,
+    material: ropeMat,
     items: hangers,
     name: 'quay-hanger',
     size: 'small',
@@ -523,7 +548,8 @@ export function installQuayEdge(deps) {
       x, y: faceTop + 0.12, z: SEAWALL_Z + 0.12,
       yaw: rawPlanks[i].yaw,
       scale3: [len, 1, 0.9 + hash01(i, 4.4) * 0.25],
-      tint: [k, k * 0.9, k * 0.72],
+      tint: [0.78 + k * 0.12, 0.8 + k * 0.1, 0.82 + k * 0.08],
+      atlas: TILE.plank,
       seed: rawPlanks[i].seed,
     });
   }
@@ -643,7 +669,7 @@ export function installQuayEdge(deps) {
   }
   const lines = [];
   for (let i = 0; i < taut.length + slack.length; i++) {
-    const mesh = makeRibbon();
+    const mesh = makeTube(ropeMat);
     root.add(mesh);
     lines.push(mesh);
   }
@@ -684,7 +710,7 @@ export function installQuayEdge(deps) {
       const a = { x: spec.cleat.x, y: spec.cleat.y + 0.12, z: spec.cleat.z };
       const sway = 0.04 * Math.sin(Math.PI * 2 * 0.1 * time + spec.phase);
       const end = { x: bow.x, y: WATER_Y + 0.08, z: bow.z };
-      writeRibbon(mesh, sampleDrop(a, end, sway));
+      writeTube(mesh, sampleDrop(a, end, sway));
     }
     for (let i = 0; i < slack.length; i++) {
       const spec = slack[i];
@@ -698,7 +724,7 @@ export function installQuayEdge(deps) {
         z: spec.cleat.z + 1.05,
       };
       const sway = 0.04 * Math.sin(Math.PI * 2 * 0.1 * time + spec.phase);
-      writeRibbon(mesh, sampleDrop(a, b, sway));
+      writeTube(mesh, sampleDrop(a, b, sway));
     }
   }
 
@@ -719,32 +745,30 @@ export function installQuayEdge(deps) {
     dirty.forEach((mesh) => { mesh.instanceMatrix.needsUpdate = true; });
   }
 
-  const stone = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    roughness: 0.86,
-    metalness: 0.04,
-    emissive: 0x2a2c30,
-    emissiveIntensity: 0.18,
-  });
   stone.name = 'quay-stone';
-  bindStone(stone);
-  stampAKit(seawallFace.geometry, 0.82);
-  stampAKit(seawallCap.geometry, 0.55);
+  function stoneStrip(width, height, depth, y, z, name) {
+    const n = Math.max(1, Math.round(width / 2.2));
+    const piece = width / n;
+    const parts = [];
+    for (let i = 0; i < n; i++) {
+      const geo = new THREE.BoxGeometry(piece * 0.985, height, depth);
+      geo.translate(-width * 0.5 + piece * (i + 0.5), y, z);
+      parts.push(geo);
+    }
+    const geo = mergeGeometries(parts, false);
+    for (let i = 0; i < parts.length; i++) parts[i].dispose();
+    const mesh = new THREE.Mesh(geo, stone);
+    mesh.name = name;
+    stampAKit(mesh.geometry, 0.3, TILE.stone);
+    root.add(mesh);
+  }
+  stampAKit(seawallFace.geometry, 0.4, TILE.stone);
+  stampAKit(seawallCap.geometry, 0.25, TILE.stone);
   seawallFace.material = stone;
   seawallCap.material = stone;
-  const skirt = new THREE.Mesh(new THREE.BoxGeometry(20.4, 0.34, 0.06), stone);
-  skirt.position.set(0, faceBottom + 0.2, SEAWALL_Z + 0.2);
-  skirt.name = 'quay-stone-skirt';
-  stampAKit(skirt.geometry, 0.35);
-  const capTop = new THREE.Mesh(new THREE.BoxGeometry(20.6, 0.05, 0.34), stone);
-  capTop.position.set(0, faceTop + 0.14, SEAWALL_Z + 0.1);
-  capTop.name = 'quay-stone-cap';
-  stampAKit(capTop.geometry, 0.2);
-  const capEdge = new THREE.Mesh(new THREE.BoxGeometry(20.6, 0.22, 0.05), stone);
-  capEdge.position.set(0, faceTop + 0.02, SEAWALL_Z + 0.26);
-  capEdge.name = 'quay-stone-edge';
-  stampAKit(capEdge.geometry, 0.25);
-  root.add(skirt, capTop, capEdge);
+  stoneStrip(20.4, 0.34, 0.06, faceBottom + 0.2, SEAWALL_Z + 0.2, 'quay-stone-skirt');
+  stoneStrip(20.6, 0.05, 0.34, faceTop + 0.14, SEAWALL_Z + 0.1, 'quay-stone-cap');
+  stoneStrip(20.6, 0.22, 0.05, faceTop + 0.02, SEAWALL_Z + 0.26, 'quay-stone-edge');
 
   function update(t) {
     const on = kitIsOn();
