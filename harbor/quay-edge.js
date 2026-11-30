@@ -10,7 +10,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { hash01 } from './kit/scatter.js';
 import { buildInstances } from './kit/instances.js';
-import { createKitMaterial, getMaterial, bindKitProgram, setKitCols } from './kit/materials.js';
+import { getMaterial, bindKitProgram } from './kit/materials.js';
 import { createLod } from './kit/lod.js';
 import { takeBudget, resolveProfile } from './kit/budgets.js';
 
@@ -35,56 +35,58 @@ function yaw2(x, salt) {
   return (hash01(x, salt) - 0.5) * 2 * DEG2;
 }
 
-function chipTexture() {
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 64;
-  const g = canvas.getContext('2d');
-  g.fillStyle = '#9aa3ae';
-  g.fillRect(0, 0, 128, 64);
-  for (let i = 0; i < 48; i++) {
-    const x = (i * 19) % 64;
-    const y = (i * 29) % 64;
-    g.fillStyle = i % 2 ? '#8b949e' : '#aeb6c0';
-    g.fillRect(x, y, 4, 2);
-    g.fillRect(64 + x, y, 4, 2);
-  }
-  g.fillStyle = '#8a3d22';
-  const chips = [
-    [70, 6, 16, 11], [102, 14, 18, 13], [78, 30, 24, 12],
-    [110, 34, 12, 18], [88, 48, 20, 12], [68, 44, 10, 14],
-  ];
-  for (let i = 0; i < chips.length; i++) {
-    const r = chips[i];
-    g.fillRect(r[0], r[1], r[2], r[3]);
-  }
-  g.strokeStyle = '#5a4034';
-  g.lineWidth = 1;
-  g.beginPath();
-  g.moveTo(66, 2);
-  g.lineTo(124, 60);
-  g.moveTo(96, 0);
-  g.lineTo(108, 64);
-  g.stroke();
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.ClampToEdgeWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.needsUpdate = true;
-  return tex;
+const DETAIL_VARY = /* glsl */`
+float dHash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float dNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  float a = dHash(i);
+  float b = dHash(i + vec2(1.0, 0.0));
+  float c = dHash(i + vec2(0.0, 1.0));
+  float d = dHash(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+`;
+
+function detailMaterial(opts, body) {
+  const mat = new THREE.MeshStandardMaterial(opts);
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = 'varying vec2 vDetailUv;\n' + shader.vertexShader.replace(
+      '#include <uv_vertex>',
+      '#include <uv_vertex>\nvDetailUv = uv;'
+    );
+    shader.fragmentShader = 'varying vec2 vDetailUv;\n' + DETAIL_VARY + shader.fragmentShader.replace(
+      '#include <color_fragment>',
+      '#include <color_fragment>\n' + body
+    );
+  };
+  bindKitProgram(mat);
+  return mat;
 }
 
 function cleatGeometry() {
-  const stem = new THREE.BoxGeometry(0.07, 0.12, 0.07);
-  stem.translate(0, 0.06, 0);
-  const hornA = new THREE.BoxGeometry(0.18, 0.035, 0.045);
-  hornA.translate(0, 0.125, 0.045);
-  const hornB = new THREE.BoxGeometry(0.18, 0.035, 0.045);
-  hornB.translate(0, 0.125, -0.045);
-  const geo = mergeGeometries([stem, hornA, hornB], false);
+  const base = new THREE.CylinderGeometry(0.085, 0.105, 0.032, 10);
+  base.translate(0, 0.016, 0);
+  const stem = new THREE.CylinderGeometry(0.026, 0.042, 0.09, 8);
+  stem.translate(0, 0.072, 0);
+  const horn = new THREE.CylinderGeometry(0.016, 0.03, 0.2, 8);
+  horn.rotateZ(Math.PI / 2);
+  horn.translate(0, 0.128, 0);
+  const tipA = new THREE.SphereGeometry(0.026, 8, 6);
+  tipA.scale(1.15, 0.85, 0.85);
+  tipA.translate(0.1, 0.132, 0);
+  const tipB = new THREE.SphereGeometry(0.026, 8, 6);
+  tipB.scale(1.15, 0.85, 0.85);
+  tipB.translate(-0.1, 0.132, 0);
+  const geo = mergeGeometries([base, stem, horn, tipA, tipB], false);
+  base.dispose();
   stem.dispose();
-  hornA.dispose();
-  hornB.dispose();
+  horn.dispose();
+  tipA.dispose();
+  tipB.dispose();
   return geo;
 }
 
@@ -121,8 +123,16 @@ float stoneB = stoneValue(vStoneW.yzx * 4.3) * stoneBw.x
   + stoneValue(vStoneW.xzy * 4.3) * stoneBw.y
   + stoneValue(vStoneW.xyz * 4.3) * stoneBw.z;
 float stoneN = stoneA * 0.65 + stoneB * 0.35;
-vec3 stoneCol = mix(vec3(0.22, 0.24, 0.28), vec3(0.10, 0.11, 0.13), stoneN);
-stoneCol *= mix(0.84, 1.06, stoneB);
+vec3 stoneCol = mix(vec3(0.62, 0.63, 0.64), vec3(0.40, 0.41, 0.43), stoneN);
+float jointX = smoothstep(0.06, 0.0, abs(fract(vStoneW.x * 0.62) - 0.5) - 0.44);
+float jointY = smoothstep(0.07, 0.0, abs(fract(vStoneW.y * 1.8) - 0.5) - 0.43);
+stoneCol = mix(stoneCol, vec3(0.16, 0.17, 0.18), max(jointX, jointY));
+float stoneLow = smoothstep(0.2, -0.35, vStoneW.y);
+stoneCol = mix(stoneCol, stoneCol * vec3(0.62, 0.7, 0.55), stoneLow * 0.65);
+float seaFace = smoothstep(0.15, 0.85, vStoneN.z);
+float streak = smoothstep(0.62, 0.86, stoneValue(vec3(vStoneW.x * 2.4, vStoneW.y * 0.35, 2.0)));
+streak *= smoothstep(0.55, -0.3, vStoneW.y);
+stoneCol = mix(stoneCol, vec3(0.55, 0.28, 0.12), seaFace * streak * 0.9);
 diffuseColor.rgb = stoneCol;
 `;
 
@@ -171,9 +181,11 @@ function kitIsOn() {
 }
 
 const lineMaterial = new THREE.MeshStandardMaterial({
-  color: 0xc4a574,
-  roughness: 0.84,
-  metalness: 0.02,
+  color: 0xe2c39a,
+  roughness: 0.72,
+  metalness: 0.04,
+  emissive: 0x8a6240,
+  emissiveIntensity: 0.45,
   side: THREE.DoubleSide,
 });
 
@@ -216,13 +228,31 @@ function writeRibbon(mesh, points) {
     const pz = lateral.x * half;
     const o = i * 6;
     arr[o] = p.x + px;
-    arr[o + 1] = p.y + 0.012;
+    arr[o + 1] = p.y + 0.035;
     arr[o + 2] = p.z + pz;
     arr[o + 3] = p.x - px;
-    arr[o + 4] = p.y - 0.012;
+    arr[o + 4] = p.y - 0.01;
     arr[o + 5] = p.z - pz;
   }
   attr.needsUpdate = true;
+}
+
+function sampleDrop(a, b, sway) {
+  const points = [];
+  const waterY = b.y;
+  for (let i = 0; i <= 16; i++) {
+    const u = i / 16;
+    const drop = Math.min(1, u / 0.2);
+    const ease = drop * drop * (3 - 2 * drop);
+    const along = u < 0.2 ? (u / 0.2) * 0.16 : 0.16 + ((u - 0.2) / 0.8) * 0.84;
+    const wobble = sway * Math.sin(Math.PI * Math.min(1, u / 0.2));
+    points.push({
+      x: a.x + (b.x - a.x) * along + wobble,
+      y: a.y + (waterY - a.y) * ease,
+      z: a.z + (b.z - a.z) * along,
+    });
+  }
+  return points;
 }
 
 function sampleCosh(a, b, sag, sway) {
@@ -280,13 +310,45 @@ export function installQuayEdge(deps) {
     x: base + (hash01(base, 0xE2D6E) - 0.5) * 0.7,
   }));
 
-  const chip = chipTexture();
-  const steel = createKitMaterial('paintedSteel', { map: chip, color: 0xffffff });
-  const galv = createKitMaterial('galvanized', { map: chip, color: 0xffffff });
-  setKitCols(steel, 2);
-  setKitCols(galv, 2);
+  const chipBody = /* glsl */`
+    float chipN = dNoise(vDetailUv * vec2(7.0, 5.0));
+    float chipN2 = dNoise(vDetailUv * vec2(16.0, 13.0) + 4.0);
+    float chip = smoothstep(0.46, 0.58, chipN * 0.7 + chipN2 * 0.3);
+    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.9, 0.32, 0.1), chip);
+  `;
+  const steel = detailMaterial({
+    color: 0x3a4048, roughness: 0.46, metalness: 0.42,
+    emissive: 0x221810, emissiveIntensity: 0.2,
+  }, chipBody);
+  const galv = detailMaterial({
+    color: 0x5a5048, roughness: 0.5, metalness: 0.38,
+    emissive: 0x24160e, emissiveIntensity: 0.28,
+  }, chipBody);
+  const wood = detailMaterial({
+    color: 0xb87a48, roughness: 0.76, metalness: 0.02,
+    emissive: 0x3a2414, emissiveIntensity: 0.12,
+  }, /* glsl */`
+    float stripe = sin(vDetailUv.x * 70.0 + dNoise(vDetailUv * vec2(2.0, 10.0)) * 8.0);
+    diffuseColor.rgb *= mix(0.32, 1.55, stripe * 0.5 + 0.5);
+    diffuseColor.rgb *= mix(0.82, 1.05, dNoise(vDetailUv * vec2(8.0, 2.0)));
+  `);
+  const slime = detailMaterial({
+    color: 0xffffff, roughness: 0.9, metalness: 0.0,
+    emissive: 0xffffff, emissiveIntensity: 0.4,
+  }, /* glsl */`
+    float barn = step(0.86, vDetailUv.y) * step(0.4, dNoise(vDetailUv * vec2(28.0, 6.0)));
+    vec3 slimeCol = mix(vec3(0.07, 0.2, 0.11), vec3(0.9, 0.86, 0.74), barn);
+    diffuseColor.rgb *= slimeCol;
+  `);
+  const rubber = detailMaterial({
+    color: 0x2a3038, roughness: 0.55, metalness: 0.12,
+    emissive: 0x12161c, emissiveIntensity: 0.15,
+  }, /* glsl */`
+    float scuff = smoothstep(0.8, 0.92, dNoise(vDetailUv * vec2(11.0, 7.0)));
+    diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(2.6, 2.5, 2.4), scuff);
+  `);
 
-  const pileGeo = new THREE.CylinderGeometry(0.07, 0.09, 1.85, 6);
+  const pileGeo = new THREE.CylinderGeometry(0.075, 0.095, 1.85, 12);
   const pileTop = faceTop - 0.05;
   const pileY = pileTop - 0.925;
   // +0.32 sits inside the toe box and the shaft disappears. Just seaward of the toe.
@@ -296,39 +358,39 @@ export function installQuayEdge(deps) {
     const x = -10.15 + i * 1.45;
     const rad = 0.92 + hash01(x, 6.1) * 0.16;
     const ht = 0.90 + hash01(x, 7.2) * 0.22;
-    const tint = 0.85 + hash01(x, 2.4) * 0.2;
+    const warm = hash01(x, 2.4);
     piles.push({
       x, y: pileY, z: pileZ,
-      yaw: 0,
+      yaw: hash01(x, 4.2) * Math.PI * 2,
       tiltX: (hash01(x, 3.3) - 0.5) * 2 * DEG15,
       tiltZ: (hash01(x, 5.5) - 0.5) * 2 * DEG15,
       scale3: [rad, ht, rad],
-      tint: [tint, tint * 0.94, tint * 0.82],
+      tint: [0.7 + warm * 0.55, 0.58 + hash01(x, 2.9) * 0.35, 0.42 + hash01(x, 3.4) * 0.22],
       seed: hash01(x, 9.1),
     });
   }
   const keptPiles = keep(piles, 'piling', profile);
   addBuilt(root, lod, buildInstances({
     geometry: pileGeo,
-    material: getMaterial('weatheredWood'),
+    material: wood,
     items: keptPiles,
     name: 'quay-piling',
     size: 'large',
     shadows: true,
   }));
 
-  const grimeGeo = new THREE.CylinderGeometry(0.105, 0.105, 0.09, 8, 1, true);
+  const slimeGeo = new THREE.CylinderGeometry(0.122, 0.116, 0.28, 12);
   const grime = keptPiles.map((p) => ({
-    x: p.x, y: WATER_Y, z: p.z,
-    yaw: 0,
-    scale3: [0.92 + hash01(p.x, 1.4) * 0.2, 1, 0.92 + hash01(p.x, 1.4) * 0.2],
-    tint: [0.35, 0.38, 0.32],
-    wear: 1,
+    x: p.x, y: WATER_Y + 0.02, z: p.z,
+    yaw: p.yaw,
+    scale3: [p.scale3[0], 1, p.scale3[2]],
+    tint: [1, 1, 1],
+    wear: 0.15,
     seed: p.seed,
   }));
   addBuilt(root, lod, buildInstances({
-    geometry: grimeGeo,
-    material: getMaterial('weatheredWood'),
+    geometry: slimeGeo,
+    material: slime,
     items: grime,
     name: 'quay-grime',
     size: 'small',
@@ -389,26 +451,47 @@ export function installQuayEdge(deps) {
     size: 'small',
   }));
 
-  const fenderGeo = new THREE.CapsuleGeometry(0.15, 0.32, 3, 8);
+  const fenderGeo = new THREE.CapsuleGeometry(0.12, 0.26, 4, 10);
+  const fenderZ = SEAWALL_Z + 0.22;
   const fenderItems = [];
   for (let i = 0; i < 8; i++) {
     const x = -9.2 + (i / 7) * 18.4;
-    const sy = 0.62 + hash01(x, 2.8) * 0.16;
-    const sx = 1.05 + hash01(x, 3.9) * 0.2;
+    const sy = 0.78 + hash01(x, 2.8) * 0.16;
+    const sx = 1.02 + hash01(x, 3.9) * 0.16;
+    const wear = 0.72 + hash01(x, 4.7) * 0.4;
     fenderItems.push({
-      x, y: 0.42, z: SEAWALL_Z + 0.25,
+      x, y: 0.34, z: fenderZ,
       yaw: yaw2(x, 11.1),
-      scale3: [sx, sy, sx],
-      tint: [0.75 + hash01(x, 4.7) * 0.2, 0.76, 0.78],
+      scale3: [sx, sy, 0.82 + hash01(x, 5.1) * 0.12],
+      tint: [wear, wear * 0.98, wear * 0.94],
       seed: hash01(x, 8.4),
     });
   }
   const keptFenders = keep(fenderItems, 'fender', profile);
   addBuilt(root, lod, buildInstances({
     geometry: fenderGeo,
-    material: getMaterial('rubber'),
+    material: rubber,
     items: keptFenders,
     name: 'quay-fender',
+    size: 'small',
+  }));
+  const hangerGeo = new THREE.CylinderGeometry(0.012, 0.014, 1, 6);
+  hangerGeo.translate(0, 0.5, 0);
+  const hangers = keptFenders.map((f) => {
+    const top = f.y + 0.22 * f.scale3[1];
+    return {
+      x: f.x, y: top, z: f.z - 0.02,
+      yaw: 0,
+      scale3: [1, Math.max(0.08, copeY - top), 1],
+      tint: [0.75, 0.78, 0.82],
+      seed: f.seed,
+    };
+  });
+  addBuilt(root, lod, buildInstances({
+    geometry: hangerGeo,
+    material: steel,
+    items: hangers,
+    name: 'quay-hanger',
     size: 'small',
   }));
 
@@ -447,25 +530,62 @@ export function installQuayEdge(deps) {
   const keptPlanks = keep(planks, 'plank', profile);
   addBuilt(root, lod, buildInstances({
     geometry: plankGeo,
-    material: getMaterial('weatheredWood'),
+    material: wood,
     items: keptPlanks,
     name: 'quay-plank',
     size: 'small',
   }));
 
-  const foamMat = createKitMaterial('quayFoam', {
-    color: 0xd5dee6,
+  const foamMat = new THREE.ShaderMaterial({
     transparent: true,
-    opacity: 0.55,
     depthWrite: false,
-    roughness: 0.25,
-    metalness: 0.0,
+    toneMapped: false,
+    uniforms: { uOp: { value: 0.8 } },
+    vertexShader: /* glsl */`
+      attribute vec4 aKit;
+      varying vec2 vUv;
+      varying float vSeed;
+      void main() {
+        vUv = uv;
+        vSeed = aKit.w;
+        vec4 mv = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      varying vec2 vUv;
+      varying float vSeed;
+      uniform float uOp;
+      float foamN(vec2 p) {
+        vec2 i = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = fract(sin(dot(i, vec2(127.1, 311.7))) * 43758.5453);
+        float b = fract(sin(dot(i + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);
+        float c = fract(sin(dot(i + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
+        float d = fract(sin(dot(i + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+      void main() {
+        vec2 q = vUv - vec2(0.5);
+        float radial = length(q) * 2.0;
+        float ang = atan(q.y, q.x);
+        float n = foamN(vec2(ang * 2.4 + vSeed * 8.0, radial * 6.0));
+        float n2 = foamN(vec2(ang * 0.7 + vSeed * 3.0, radial * 2.5));
+        float broken = radial + (n - 0.5) * 0.42;
+        float alpha = smoothstep(0.18, 0.34, radial);
+        alpha *= 1.0 - smoothstep(0.52, 0.98, broken);
+        alpha *= 0.28 + 0.72 * n2;
+        if (alpha < 0.04) discard;
+        vec3 col = mix(vec3(0.62, 0.70, 0.74), vec3(0.9, 0.93, 0.95), n2);
+        gl_FragColor = vec4(col, alpha * uOp);
+      }
+    `,
   });
-  foamMat.toneMapped = true;
-  const foamGeo = new THREE.TorusGeometry(0.22, 0.02, 6, 16);
-  foamGeo.rotateX(Math.PI / 2);
+  const foamGeo = new THREE.RingGeometry(0.1, 0.46, 28);
+  foamGeo.rotateX(-Math.PI / 2);
   const foamItems = keptPiles.map((p) => ({
-    x: p.x, y: WATER_Y + 0.14, z: p.z,
+    x: p.x, y: WATER_Y + 0.03, z: p.z,
     yaw: 0,
     seed: p.seed,
     tint: [0.85, 0.9, 0.95],
@@ -562,33 +682,36 @@ export function installQuayEdge(deps) {
       if (!bow) { mesh.visible = false; continue; }
       mesh.visible = true;
       const a = { x: spec.cleat.x, y: spec.cleat.y + 0.12, z: spec.cleat.z };
-      const sag = sagAbove(a, bow, WATER_Y + 0.05);
       const sway = 0.04 * Math.sin(Math.PI * 2 * 0.1 * time + spec.phase);
-      writeRibbon(mesh, sampleCosh(a, bow, sag, sway));
+      const end = { x: bow.x, y: WATER_Y + 0.08, z: bow.z };
+      writeRibbon(mesh, sampleDrop(a, end, sway));
     }
     for (let i = 0; i < slack.length; i++) {
       const spec = slack[i];
       const mesh = lines[n++];
       mesh.visible = true;
       const a = { x: spec.cleat.x, y: spec.cleat.y + 0.12, z: spec.cleat.z };
-      const b = { x: spec.cleat.x, y: WATER_Y - 0.12, z: spec.cleat.z + 1.2 };
-      const mid = (a.y + b.y) * 0.5;
-      const sag = Math.max(0.12, mid - (WATER_Y - 0.18));
+      const side = spec.cleat.baseX >= 0 ? 1 : -1;
+      const b = {
+        x: spec.cleat.x + side * (Math.abs(spec.cleat.baseX) < 4 ? 3.4 : 1.4),
+        y: WATER_Y + 0.08,
+        z: spec.cleat.z + 1.05,
+      };
       const sway = 0.04 * Math.sin(Math.PI * 2 * 0.1 * time + spec.phase);
-      writeRibbon(mesh, sampleCosh(a, b, sag, sway));
+      writeRibbon(mesh, sampleDrop(a, b, sway));
     }
   }
 
   function updateFoam(t) {
     const time = freezeMotion ? 1.25 : t;
-    foamMat.opacity = 0.42 + 0.2 * Math.sin(time * Math.PI * 2 * 0.4);
+    foamMat.uniforms.uOp.value = 0.55 + 0.3 * Math.sin(time * Math.PI * 2 * 0.4);
     const dirty = new Set();
     for (let i = 0; i < foamAnim.length; i++) {
       const row = foamAnim[i];
-      const pulse = 1 + 0.12 * Math.sin(Math.PI * 2 * 0.4 * time + row.it.seed * 6.28318);
+      const pulse = 1 + 0.14 * Math.sin(Math.PI * 2 * 0.4 * time + row.it.seed * 6.28318);
       dummy.position.set(row.it.x, row.it.y, row.it.z);
       dummy.rotation.set(0, 0, 0);
-      dummy.scale.set(pulse, pulse, pulse);
+      dummy.scale.set(pulse, 1, pulse);
       dummy.updateMatrix();
       row.mesh.setMatrixAt(row.index, dummy.matrix);
       dirty.add(row.mesh);
@@ -597,9 +720,11 @@ export function installQuayEdge(deps) {
   }
 
   const stone = new THREE.MeshStandardMaterial({
-    color: 0x4a5160,
-    roughness: 0.9,
+    color: 0xffffff,
+    roughness: 0.86,
     metalness: 0.04,
+    emissive: 0x2a2c30,
+    emissiveIntensity: 0.18,
   });
   stone.name = 'quay-stone';
   bindStone(stone);
@@ -607,6 +732,19 @@ export function installQuayEdge(deps) {
   stampAKit(seawallCap.geometry, 0.55);
   seawallFace.material = stone;
   seawallCap.material = stone;
+  const skirt = new THREE.Mesh(new THREE.BoxGeometry(20.4, 0.34, 0.06), stone);
+  skirt.position.set(0, faceBottom + 0.2, SEAWALL_Z + 0.2);
+  skirt.name = 'quay-stone-skirt';
+  stampAKit(skirt.geometry, 0.35);
+  const capTop = new THREE.Mesh(new THREE.BoxGeometry(20.6, 0.05, 0.34), stone);
+  capTop.position.set(0, faceTop + 0.14, SEAWALL_Z + 0.1);
+  capTop.name = 'quay-stone-cap';
+  stampAKit(capTop.geometry, 0.2);
+  const capEdge = new THREE.Mesh(new THREE.BoxGeometry(20.6, 0.22, 0.05), stone);
+  capEdge.position.set(0, faceTop + 0.02, SEAWALL_Z + 0.26);
+  capEdge.name = 'quay-stone-edge';
+  stampAKit(capEdge.geometry, 0.25);
+  root.add(skirt, capTop, capEdge);
 
   function update(t) {
     const on = kitIsOn();
