@@ -157,6 +157,34 @@ function bindStone(mat) {
   bindKitProgram(mat);
 }
 
+// One photo per this many scene units, then the atlas shader fracts inside the column.
+const STONE_TILE = 1.7;
+
+function tileStoneUv(geo) {
+  const pos = geo.getAttribute('position');
+  const nrm = geo.getAttribute('normal');
+  const uv = geo.getAttribute('uv');
+  for (let i = 0; i < pos.count; i++) {
+    const nx = Math.abs(nrm.getX(i));
+    const ny = Math.abs(nrm.getY(i));
+    const nz = Math.abs(nrm.getZ(i));
+    let u;
+    let v;
+    if (nx >= ny && nx >= nz) {
+      u = pos.getZ(i);
+      v = pos.getY(i);
+    } else if (ny >= nx && ny >= nz) {
+      u = pos.getX(i);
+      v = pos.getZ(i);
+    } else {
+      u = pos.getX(i);
+      v = pos.getY(i);
+    }
+    uv.setXY(i, u / STONE_TILE, v / STONE_TILE);
+  }
+  uv.needsUpdate = true;
+}
+
 function stampAKit(geo, wear, atlas) {
   const n = geo.getAttribute('position').count;
   const arr = new Float32Array(n * 4);
@@ -368,6 +396,15 @@ export function installQuayEdge(deps) {
     atlas.needsUpdate = true;
   };
   atlasImg.src = new URL('./assets/quay-edge-atlas.png', import.meta.url).href;
+  // The kit remap writes vMapUv only. emissiveMap samples vEmissiveMapUv,
+  // which stayed on the full sheet, so a 0–1 face showed the wood column
+  // beside the stone column. Fract U inside the chosen column for both.
+  const ATLAS_UV = /* glsl */`
+vMapUv.x = (kitTile + clamp(fract(vMapUv.x), 0.02, 0.98)) * kitCell;
+#ifdef USE_EMISSIVEMAP
+  vEmissiveMapUv.x = (kitTile + clamp(fract(vEmissiveMapUv.x), 0.02, 0.98)) * kitCell;
+#endif
+`;
   function atlasMaterial(roughness, metalness, emissiveIntensity) {
     const mat = new THREE.MeshStandardMaterial({
       map: atlas,
@@ -380,6 +417,20 @@ export function installQuayEdge(deps) {
     });
     bindKitProgram(mat);
     setKitCols(mat, ATLAS_COLS);
+    const prev = mat.onBeforeCompile;
+    const prevKey = mat.customProgramCacheKey;
+    mat.onBeforeCompile = (shader) => {
+      if (prev) prev(shader);
+      shader.vertexShader = shader.vertexShader.replace(
+        'vMapUv.x = (kitTile + clamp(vMapUv.x, 0.02, 0.98)) * kitCell;',
+        ATLAS_UV.trim()
+      );
+    };
+    mat.customProgramCacheKey = function quayAtlasKey() {
+      const base = prevKey ? prevKey.call(this) : '';
+      return base + '|quay-atlas-col-v1';
+    };
+    mat.needsUpdate = true;
     return mat;
   }
   const wood = atlasMaterial(0.84, 0.02, 0.22);
@@ -757,11 +808,14 @@ export function installQuayEdge(deps) {
     }
     const geo = mergeGeometries(parts, false);
     for (let i = 0; i < parts.length; i++) parts[i].dispose();
+    tileStoneUv(geo);
     const mesh = new THREE.Mesh(geo, stone);
     mesh.name = name;
     stampAKit(mesh.geometry, 0.3, TILE.stone);
     root.add(mesh);
   }
+  tileStoneUv(seawallFace.geometry);
+  tileStoneUv(seawallCap.geometry);
   stampAKit(seawallFace.geometry, 0.4, TILE.stone);
   stampAKit(seawallCap.geometry, 0.25, TILE.stone);
   seawallFace.material = stone;
