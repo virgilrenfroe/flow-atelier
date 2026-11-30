@@ -2,6 +2,10 @@ import * as THREE from 'three';
 import * as CANNON from 'cannon-es';
 import { live } from './live.js';
 import { trackDisposable } from './dispose.js';
+import {
+  bindPropWear, chamferGeometry, CM, contactMaterial, contactPlane,
+  onWear2, wear2On, wearTintUniform,
+} from '../noctuary/prop-wear2.js';
 
 // Quay props, buoyancy, wind, shop glass, springs, pennants, and the Signal beacon.
 // Cannon world + collision slabs stay here so main.js can keep the district mesh.
@@ -39,6 +43,8 @@ physWorld.addContactMaterial(new CANNON.ContactMaterial(physGroundMat, physCrate
 }));
 
 const physEntries = []; // { mesh, body, kind, mass, spawn, halfExtents? }
+const contactAxis = new CANNON.Vec3();
+const contactWorld = new CANNON.Vec3();
 const physCrates = [];
 const physLanterns = [];
 const physConstraints = [];
@@ -56,6 +62,22 @@ const physHooks = {
 function physSync(entry) {
   entry.mesh.position.copy(entry.body.position);
   entry.mesh.quaternion.copy(entry.body.quaternion);
+  if (entry.contact && entry.halfExtents) {
+    const he = entry.halfExtents;
+    const body = entry.body;
+    const axis = contactAxis;
+    let h = 0;
+    body.vectorToWorldFrame(axis.set(he.x || 0, 0, 0), contactWorld);
+    h += Math.abs(contactWorld.y);
+    body.vectorToWorldFrame(axis.set(0, he.y || 0, 0), contactWorld);
+    h += Math.abs(contactWorld.y);
+    body.vectorToWorldFrame(axis.set(0, 0, he.z || 0), contactWorld);
+    h += Math.abs(contactWorld.y);
+    const y = body.position.y - h + 0.01;
+    entry.contact.visible = wear2On() && y < 0.55;
+    entry.contact.position.set(body.position.x, Math.max(y, 0.012), body.position.z);
+    entry.contact.quaternion.identity();
+  }
 }
 
 function physAdd(mesh, body, kind, mass) {
@@ -244,6 +266,7 @@ window.__harborIron = {
 };
 const ironCache = location.protocol === 'file:' ? '' : '?v=iron1';
 const ironWearMats = [signalIron, signalVisorMat, ironMatStd, ironWarmStd, strandPostMat];
+for (let i = 0; i < ironWearMats.length; i++) bindPropWear(ironWearMats[i], 'iron');
 // Dedicated sheets replace Studio's street-atlas row-2 crop on props only.
 // The seed still runs; applyDedicatedPropWear puts these maps back on top.
 const dedicatedPropWear = { iron: null, crate: null };
@@ -596,6 +619,7 @@ const crateWearMat = new THREE.MeshStandardMaterial({
   emissiveMap: crateFallbackMap,
   emissiveIntensity: 0.08,
 });
+bindPropWear(crateWearMat, 'crate');
 window.__harborCrates = {
   ready: false,
   atlas: '06-intermediate-assets/quay-crate-atlas.png',
@@ -691,11 +715,45 @@ const HARBOR_CRATE_DEFS = [
   { size: [0.24, 0.16, 0.24], mass: 0.45, color: 0xc4a574, emissive: 0xf0c24b, ei: 0.06, pos: [-4.1, 0.75, 3.5], yaw: -0.2, label: 'light' },
 ];
 
+function mapCrateFaceUV(face, lu, lv, sx, sy, sz, col) {
+  const table = [
+    { row: CRATE_FACE_ROW.side, w: sz, h: sy, mirrorU: false, flipV: false },
+    { row: CRATE_FACE_ROW.side, w: sz, h: sy, mirrorU: true, flipV: false },
+    { row: CRATE_FACE_ROW.lid, w: sx, h: sz, mirrorU: false, flipV: false },
+    { row: CRATE_FACE_ROW.side, w: sx, h: sz, mirrorU: false, flipV: true },
+    { row: CRATE_FACE_ROW.front, w: sx, h: sy, mirrorU: false, flipV: false },
+    { row: CRATE_FACE_ROW.back, w: sx, h: sy, mirrorU: false, flipV: false },
+  ];
+  const spec = table[face] || table[4];
+  let u = lu;
+  let v = lv;
+  if (spec.mirrorU) u = 1 - u;
+  if (spec.flipV) v = 1 - v;
+  const win = crateFaceWindow(spec.w, spec.h);
+  const uu = win[0] + u * (win[2] - win[0]);
+  const vv = win[1] + v * (win[3] - win[1]);
+  return crateAtlasUV(col, spec.row, uu, vv);
+}
+
 function makeHarborCrate(def, col) {
   const [sx, sy, sz] = def.size;
   const geo = new THREE.BoxGeometry(sx, sy, sz);
   stampHarborCrateUVs(geo, col, sx, sy, sz);
-  const mesh = new THREE.Mesh(geo, crateWearMat);
+  const chamfer = (1.05 + (col % 3) * 0.4) * CM;
+  const wornGeo = chamferGeometry(sx, sy, sz, chamfer, (face, lu, lv) => (
+    mapCrateFaceUV(face, lu, lv, sx, sy, sz, col)
+  ));
+  const mesh = new THREE.Mesh(wear2On() ? wornGeo : geo, crateWearMat);
+  mesh.userData.sharpGeo = geo;
+  mesh.userData.chamferGeo = wornGeo;
+  mesh.userData.wearTint = new THREE.Color().setRGB(
+    0.86 + (col % 2) * 0.06,
+    0.78 + (col % 3) * 0.04,
+    0.68 + (col % 4) * 0.03
+  );
+  mesh.onBeforeRender = () => {
+    wearTintUniform.value.copy(mesh.userData.wearTint);
+  };
   mesh.name = `quay-crate-${col}`;
   const body = new CANNON.Body({
     mass: physFreeze ? 0 : def.mass,
@@ -716,6 +774,14 @@ function makeHarborCrate(def, col) {
   }
   const entry = physAdd(mesh, body, 'crate', def.mass);
   entry.halfExtents = new CANNON.Vec3(sx / 2, sy / 2, sz / 2);
+  const blob = new THREE.Mesh(contactPlane(), contactMaterial());
+  blob.name = `quay-crate-contact-${col}`;
+  blob.scale.set(Math.max(sx, sz) * 1.45, 1, Math.max(sx, sz) * 1.45);
+  blob.renderOrder = 2;
+  blob.raycast = () => {};
+  scene.add(blob);
+  entry.contact = blob;
+  physSync(entry);
   entry.volume = sx * sy * sz;
   entry.density = def.mass / Math.max(entry.volume, 1e-4);
   entry.densityLabel = def.label || 'mid';
@@ -3574,6 +3640,7 @@ window.addEventListener('noctuary-springs-toggle', () => springSetOn(!physSpring
     return bodies.length;
   }
   trackDisposable('page', disposePhysics);
+  window.__harborPhysicsCrates = physCrates;
 
   return {
     beaconLight, haloMat, harborWind, physFreeze,
@@ -3586,5 +3653,20 @@ window.addEventListener('noctuary-springs-toggle', () => springSetOn(!physSpring
     basinBuoy, physCrateMat, physAdd, physHooks, crateInBasinXZ,
     disposePhysics,
     HARBOR_CRATE_DEFS, RUBE_PLATE, RUBE_GATE, RUBE_VESSEL,
+    ironHide: {
+      bollards: PHYS_BOLLARD_POS.map(([x, , z]) => ({ x, z, r: 0.22 })),
+      posts: PHYS_LANTERN_DEFS.map((d) => ({ x: d.post[0], z: d.post[2], r: 0.35 })),
+    },
   };
 }
+
+onWear2((on) => {
+  const crates = window.__harborPhysicsCrates;
+  if (!crates) return;
+  for (let i = 0; i < crates.length; i++) {
+    const entry = crates[i];
+    if (!entry || !entry.mesh || !entry.mesh.userData.chamferGeo) continue;
+    entry.mesh.geometry = on ? entry.mesh.userData.chamferGeo : entry.mesh.userData.sharpGeo;
+    if (entry.contact) entry.contact.visible = on;
+  }
+});

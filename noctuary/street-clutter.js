@@ -7,6 +7,8 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { planStreetClutter } from "./street-clutter-plan.mjs";
+import { propJitter, mulberry32 } from "./prop-wear-geom.mjs";
+import { makeContactMesh, onWear2, wear2On } from "./prop-wear2.js";
 
 const CELL = {
   manhole: [0, 0],
@@ -334,8 +336,10 @@ const VERT = /* glsl */`
   varying vec2 vUv;
   varying vec3 vWorldPos;
   varying vec3 vNormalW;
+  varying vec3 vTint;
   void main() {
     vUv = uv;
+    vTint = instanceColor;
     vec4 world = instanceMatrix * vec4(position, 1.0);
     vWorldPos = world.xyz;
     vNormalW = normalize(mat3(instanceMatrix) * normal);
@@ -347,11 +351,19 @@ const FRAG = /* glsl */`
   varying vec2 vUv;
   varying vec3 vWorldPos;
   varying vec3 vNormalW;
+  varying vec3 vTint;
   uniform sampler2D uAtlas;
+  uniform sampler2D uNormal;
   uniform float uAtlasOn;
+  uniform float uWear2;
   uniform float uCut;
   uniform vec3 uFogColor;
   uniform float uFogDensity;
+
+  vec3 wearLin(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+  }
+
   void main() {
     vec4 texel = texture2D(uAtlas, vUv);
     if (texel.a < uCut) discard;
@@ -360,11 +372,61 @@ const FRAG = /* glsl */`
     float ndl = clamp(dot(N, L), 0.0, 1.0);
     float hemi = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 photo = texel.rgb;
-    vec3 lit = photo * (0.55 + 0.62 * ndl) + photo * hemi * 0.12;
-    lit += vec3(0.025, 0.028, 0.04) * (1.0 - ndl);
+    vec3 classic = photo * (0.55 + 0.62 * ndl) + photo * hemi * 0.12;
+    classic += vec3(0.025, 0.028, 0.04) * (1.0 - ndl);
     if (uAtlasOn < 0.5) {
       float g = fract(sin(dot(vUv, vec2(19.1, 73.4))) * 43758.5);
-      lit = vec3(0.09, 0.09, 0.10) + g * 0.025;
+      classic = vec3(0.09, 0.09, 0.10) + g * 0.025;
+    }
+    vec3 lit = classic;
+    if (uWear2 > 0.5 && uAtlasOn > 0.5) {
+      vec3 lin = wearLin(texel.rgb);
+      float luma = dot(lin, vec3(0.30, 0.59, 0.11));
+      vec3 mapN = texture2D(uNormal, vUv).xyz * 2.0 - 1.0;
+      vec3 dp1 = dFdx(vWorldPos);
+      vec3 dp2 = dFdy(vWorldPos);
+      vec2 du1 = dFdx(vUv);
+      vec2 du2 = dFdy(vUv);
+      vec3 T = dp1 * du2.y - dp2 * du1.y;
+      float tLen = length(T);
+      if (tLen > 1e-5) {
+        T /= tLen;
+        vec3 B = normalize(cross(N, T));
+        N = normalize(mat3(T, B, N) * vec3(mapN.xy * 0.85, mapN.z));
+      }
+      float col = floor(vUv.x * 4.0);
+      float row = floor((1.0 - vUv.y) * 4.0);
+      float iron = 0.0;
+      iron += (1.0 - step(0.5, row)) * (1.0 - step(1.5, col));
+      iron += step(1.5, row) * (1.0 - step(2.5, row)) * (1.0 - step(1.5, col));
+      iron += step(2.5, row) * step(1.5, col) * (1.0 - step(2.5, col));
+      iron += step(0.5, row) * (1.0 - step(1.5, row)) * (1.0 - step(0.5, col));
+      iron += step(2.5, row) * (1.0 - step(0.5, col));
+      float painted = 0.0;
+      painted += step(2.5, row) * step(2.5, col);
+      painted += step(0.5, row) * (1.0 - step(1.5, row)) * step(0.5, col) * (1.0 - step(1.5, col));
+      float crevice = smoothstep(0.42, 0.05, luma);
+      float curv = clamp(length(fwidth(N)) * 18.0, 0.0, 1.0);
+      float orange = smoothstep(0.02, 0.14, lin.r - lin.b) * smoothstep(0.04, 0.16, lin.g);
+      float red = smoothstep(0.05, 0.18, lin.r - lin.g);
+      float drip = smoothstep(0.72, 0.08, fract(vWorldPos.y * 2.4 + vTint.r * 3.0));
+      drip *= smoothstep(0.7, 0.92, fract(sin(floor(vWorldPos.x * 7.0) * 12.3) * 43758.0));
+      float sat = max(photo.r, max(photo.g, photo.b)) - min(photo.r, min(photo.g, photo.b));
+      float grey = 1.0 - smoothstep(0.06, 0.22, sat);
+      float rust = clamp(orange * (0.35 + crevice) + drip * 0.55, 0.0, 1.0);
+      float chip = smoothstep(0.35, 0.9, curv);
+      float paint = clamp(painted * (1.0 - chip * 0.7), 0.0, 1.0);
+      float metal = clamp(iron * grey * (1.0 - rust) * (1.0 - paint) + chip * iron * 0.5, 0.0, 1.0);
+      lit = classic * mix(vec3(0.92), vTint, 0.35);
+      lit *= mix(1.0, 0.7, crevice);
+      lit = mix(lit, lit * vec3(1.22, 0.7, 0.4), rust * 0.4);
+      float rough = mix(0.45, 0.92, crevice);
+      rough = mix(rough, 0.84, rust);
+      rough = mix(rough, 0.3, chip * metal);
+      vec3 V = normalize(cameraPosition - vWorldPos);
+      vec3 H = normalize(L + V);
+      float spec = pow(clamp(dot(N, H), 0.0, 1.0), mix(10.0, 42.0, 1.0 - rough)) * (1.0 - rough) * ndl;
+      lit += vec3(0.53, 0.54, 0.55) * spec * metal * 0.4;
     }
     float dist = length(vWorldPos - cameraPosition);
     float fog = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist * 12.0);
@@ -372,11 +434,56 @@ const FRAG = /* glsl */`
   }
 `;
 
-function makeMat(polygonOffset) {
+function heightToNormal(image) {
+  const w = 512;
+  const h = 512;
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const g = canvas.getContext("2d", { willReadFrequently: true });
+  g.drawImage(image, 0, 0, w, h);
+  const src = g.getImageData(0, 0, w, h);
+  const out = g.createImageData(w, h);
+  const strength = 3.2;
+  const lum = (x, y) => {
+    const x2 = Math.min(w - 1, Math.max(0, x));
+    const y2 = Math.min(h - 1, Math.max(0, y));
+    const i = (y2 * w + x2) * 4;
+    return (src.data[i] * 0.3 + src.data[i + 1] * 0.59 + src.data[i + 2] * 0.11) / 255;
+  };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const nx = (lum(x - 1, y) - lum(x + 1, y)) * strength;
+      const ny = (lum(x, y - 1) - lum(x, y + 1)) * strength;
+      const nz = 1;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      const i = (y * w + x) * 4;
+      out.data[i] = (nx / len * 0.5 + 0.5) * 255;
+      out.data[i + 1] = (ny / len * 0.5 + 0.5) * 255;
+      out.data[i + 2] = (nz / len * 0.5 + 0.5) * 255;
+      out.data[i + 3] = 255;
+    }
+  }
+  g.putImageData(out, 0, 0);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+const flatNormal = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
+flatNormal.colorSpace = THREE.NoColorSpace;
+flatNormal.needsUpdate = true;
+
+function makeMat(polygonOffset, wear) {
   const mat = new THREE.ShaderMaterial({
     uniforms: {
       uAtlas: { value: null },
+      uNormal: { value: flatNormal },
       uAtlasOn: { value: 0 },
+      uWear2: { value: wear ? 1 : 0 },
       uCut: { value: 0.28 },
       uFogColor: { value: new THREE.Color(0x05060a) },
       uFogDensity: { value: 0.018 },
@@ -405,16 +512,21 @@ function centroid(list) {
 }
 
 export function mountStreetClutter({ scene, world, CANNON, atlasUrl, anchors, enabled }) {
-  const plan = planStreetClutter(anchors);
-  const group = new THREE.Group();
-  group.name = "harbor-street-clutter";
-  const opaque = makeMat(false);
-  const decal = makeMat(true);
-  const materials = [opaque, decal];
-  const bodies = [];
+  const wornPlan = planStreetClutter(anchors, { wear2: true });
+  const classicPlan = planStreetClutter(anchors, { wear2: false });
+  const root = new THREE.Group();
+  root.name = "harbor-street-clutter";
+  const opaqueWear = makeMat(false, true);
+  const decalWear = makeMat(true, true);
+  const opaqueClassic = makeMat(false, false);
+  const decalClassic = makeMat(true, false);
+  const materials = [opaqueWear, decalWear, opaqueClassic, decalClassic];
+  const wornBodies = [];
+  const classicBodies = [];
   let on = enabled !== false;
+  let wear = wear2On();
 
-  function addBody(it) {
+  function addBody(it, list, active) {
     if (!world || !CANNON || !it.solid) return;
     const body = new CANNON.Body({
       mass: 0,
@@ -424,68 +536,143 @@ export function mountStreetClutter({ scene, world, CANNON, atlasUrl, anchors, en
     });
     body.quaternion.setFromEuler(0, it.yaw || 0, 0);
     if (it.surface === "quay") body.position.y += 0.012;
-    bodies.push(body);
-    if (on) world.addBody(body);
-  }
-
-  const byKind = {};
-  for (let i = 0; i < plan.items.length; i++) {
-    const it = plan.items[i];
-    if (!byKind[it.kind]) byKind[it.kind] = [];
-    byKind[it.kind].push(it);
+    list.push(body);
+    if (active) world.addBody(body);
   }
 
   const dummy = new THREE.Object3D();
-  const kinds = Object.keys(byKind);
-  for (let k = 0; k < kinds.length; k++) {
-    const kind = kinds[k];
-    const list = byKind[kind];
-    const geo = GEOS[kind]();
-    const mesh = new THREE.InstancedMesh(geo, DECAL.has(kind) ? decal : opaque, list.length);
-    mesh.name = "clutter-" + kind;
-    mesh.frustumCulled = false;
-    mesh.castShadow = false;
-    mesh.receiveShadow = true;
-    if (DECAL.has(kind)) mesh.renderOrder = 2;
-    for (let i = 0; i < list.length; i++) {
-      const it = list[i];
-      const lift = it.rx ? 0.014 : 0;
-      dummy.position.set(it.x, it.y + lift, it.z);
-      dummy.rotation.set(it.rx || 0, it.yaw || 0, 0);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(i, dummy.matrix);
-      addBody(it);
+  const tint = new THREE.Color();
+
+  function build(plan, worn) {
+    const group = new THREE.Group();
+    group.name = worn ? "harbor-street-clutter-wear" : "harbor-street-clutter-classic";
+    const opaque = worn ? opaqueWear : opaqueClassic;
+    const decal = worn ? decalWear : decalClassic;
+    const bodies = worn ? wornBodies : classicBodies;
+    const byKind = {};
+    for (let i = 0; i < plan.items.length; i++) {
+      const it = plan.items[i];
+      if (!byKind[it.kind]) byKind[it.kind] = [];
+      byKind[it.kind].push(it);
     }
-    mesh.instanceMatrix.needsUpdate = true;
-    group.add(mesh);
+    const kinds = Object.keys(byKind);
+    let blobN = 0;
+    const blobs = worn ? makeContactMesh(Math.max(1, plan.items.length)) : null;
+    for (let k = 0; k < kinds.length; k++) {
+      const kind = kinds[k];
+      const list = byKind[kind];
+      const geo = GEOS[kind]();
+      const mesh = new THREE.InstancedMesh(geo, DECAL.has(kind) ? decal : opaque, list.length);
+      mesh.name = (worn ? "clutter-" : "clutter-classic-") + kind;
+      mesh.frustumCulled = false;
+      mesh.castShadow = false;
+      mesh.receiveShadow = true;
+      if (DECAL.has(kind)) mesh.renderOrder = 2;
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i];
+        const j = worn ? propJitter(0xA11E, i + k * 23, it.kind) : null;
+        const yaw = (it.yaw || 0) + (j ? j.yaw : 0);
+        const tiltX = j ? j.tiltX : 0;
+        const tiltZ = j ? j.tiltZ : 0;
+        const scale = j ? Math.abs(j.scale) : 1;
+        const lift = it.rx ? 0.014 : 0;
+        dummy.position.set(it.x, it.y + lift, it.z);
+        dummy.rotation.order = "YXZ";
+        dummy.rotation.set((it.rx || 0) + tiltX, yaw, tiltZ);
+        dummy.scale.set(scale, scale, scale);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(i, dummy.matrix);
+        if (worn) {
+          const rng = mulberry32((0x71C + i * 17 + k * 131) >>> 0);
+          tint.setRGB(0.72 + rng() * 0.22, 0.66 + rng() * 0.2, 0.58 + rng() * 0.16);
+        } else {
+          tint.setRGB(1, 1, 1);
+        }
+        mesh.setColorAt(i, tint);
+        addBody(it, bodies, worn ? wear && on : !wear && on);
+        if (blobs) {
+          const foot = (CLUTTER_SPEC_FOOT[kind] || 0.12) * 2.5 * scale;
+          dummy.position.set(it.x, it.y + 0.006, it.z);
+          dummy.rotation.set(0, yaw, 0);
+          dummy.scale.set(foot, 1, foot);
+          dummy.updateMatrix();
+          blobs.setMatrixAt(blobN++, dummy.matrix);
+        }
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+      mesh.computeBoundingSphere();
+      group.add(mesh);
+    }
+    if (blobs) {
+      blobs.count = blobN;
+      blobs.instanceMatrix.needsUpdate = true;
+      blobs.computeBoundingSphere();
+      group.add(blobs);
+    }
+    group.visible = worn ? (on && wear) : (on && !wear);
+    root.add(group);
+    return group;
   }
 
-  group.visible = on;
-  scene.add(group);
+  const CLUTTER_SPEC_FOOT = {
+    manhole: 0.16, inlet: 0.14, grate: 0.2, can: 0.16, dumpster: 0.34,
+    bag: 0.12, litter: 0.1, cardboard: 0.14, hydrant: 0.16, bench: 0.28,
+    pit: 0.22, weed: 0.1, planter: 0.16,
+  };
+  const wornGroup = build(wornPlan, true);
+  const classicGroup = build(classicPlan, false);
+  scene.add(root);
+
+  function activePlan() {
+    return wear ? wornPlan : classicPlan;
+  }
+
+  function syncBodies() {
+    wornGroup.visible = on && wear;
+    classicGroup.visible = on && !wear;
+    if (!world) return;
+    const lists = [wornBodies, classicBodies];
+    for (let p = 0; p < lists.length; p++) {
+      const active = (p === 0) === wear;
+      const list = lists[p];
+      for (let i = 0; i < list.length; i++) {
+        const body = list[i];
+        const want = on && active;
+        if (want && body.world !== world) world.addBody(body);
+        if (!want && body.world === world) world.removeBody(body);
+      }
+    }
+  }
+
+  onWear2((next) => {
+    wear = !!next;
+    syncBodies();
+    state.counts = activePlan().counts;
+    state.total = activePlan().total;
+    state.items = activePlan().items;
+    state.wear2 = wear;
+  });
 
   const state = {
-    counts: plan.counts,
-    total: plan.total,
-    items: plan.items,
-    wider: plan.wider,
-    live: plan.live,
+    counts: activePlan().counts,
+    total: activePlan().total,
+    items: activePlan().items,
+    wider: wornPlan.wider,
+    live: wornPlan.live,
     atlas: "pending",
-    group,
+    wear2: wear,
+    group: root,
     enabled() { return on; },
     setEnabled(v) {
       on = !!v;
-      group.visible = on;
-      if (!world) return on;
-      for (let i = 0; i < bodies.length; i++) {
-        const body = bodies[i];
-        if (on && body.world !== world) world.addBody(body);
-        if (!on && body.world === world) world.removeBody(body);
-      }
+      syncBodies();
       return on;
     },
     toggle() { return state.setEnabled(!on); },
     frame(mode, camera, controls) {
       if (!camera || !controls) return;
+      const plan = activePlan();
       const hero = plan.items.filter((it) => it.hero);
       const quay = plan.items.filter((it) => it.surface === "quay");
       const c = hero.length ? centroid(hero) : centroid(plan.items);
@@ -528,6 +715,15 @@ export function mountStreetClutter({ scene, world, CANNON, atlasUrl, anchors, en
       } else if (mode === "street") {
         camera.position.set(c.x + 1.6, 1.85, c.z + 2.35);
         controls.target.set(c.x, 0.32, c.z);
+      } else if (mode === "wear") {
+        const hydrant = heroOf("hydrant");
+        const hx = hydrant ? hydrant.x : c.x;
+        const hz = hydrant ? hydrant.z : c.z;
+        camera.position.set(hx + 2.05, 1.42, hz + 3.45);
+        controls.target.set(hx - 0.15, 0.24, hz + 0.05);
+      } else if (mode === "rust") {
+        const it = heroOf("hydrant") || heroOf("can");
+        if (it) stand(it, 0.28, 0.16, 0.08, 0.15);
       } else {
         camera.position.set(c.x + 0.15, y + 0.62, c.z + 1.45);
         controls.target.set(c.x, 0.22, c.z - 0.05);
@@ -547,8 +743,11 @@ export function mountStreetClutter({ scene, world, CANNON, atlasUrl, anchors, en
       tex.generateMipmaps = true;
       tex.anisotropy = 8;
       tex.needsUpdate = true;
+      let normal = flatNormal;
+      try { normal = heightToNormal(tex.image); } catch (err) { normal = flatNormal; }
       for (let i = 0; i < materials.length; i++) {
         materials[i].uniforms.uAtlas.value = tex;
+        materials[i].uniforms.uNormal.value = normal;
         materials[i].uniforms.uAtlasOn.value = 1;
       }
       state.atlas = "street-clutter-packed";
