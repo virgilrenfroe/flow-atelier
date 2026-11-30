@@ -17,6 +17,7 @@ import { mountSignalHolo } from '../noctuary/i0x-signal-holo.js';
 import { mountStreetWalker } from '../noctuary/street-walker.js';
 import { mountStreetClutter } from '../noctuary/street-clutter.js';
 import { installHarborKit } from './kit/install.js';
+import { installQuayEdge } from './quay-edge.js';
 import { layoutAlong } from '../noctuary/prop-wear-geom.mjs';
 import {
   makeContactMesh, makeRig, onWear2, setWear2, varyMatrix, varyPoint, wear2On, wearUniform,
@@ -4239,6 +4240,12 @@ const harborCraft = installHarborCraft({
   physCrates: harborPhysics.physCrates,
   crateInBasinXZ: harborPhysics.crateInBasinXZ,
 });
+const quayEdge = installQuayEdge({
+  scene, camera, renderer, waterMat,
+  SEAWALL_Z, faceTop, faceBottom, WATER_Y, freezeMotion,
+  seawallFace, seawallCap,
+  setEdgeHardwareVisible: window.__harborBatch && window.__harborBatch.setEdgeHardwareVisible,
+});
 
 // Street clutter — shared photo atlas, props only. Anchored to the live
 // sidewalk / curb / quay slab. L toggles. ?clutter=0 starts hidden.
@@ -4524,6 +4531,7 @@ function tick() {
   waterMat.uniforms.uLampA.value.set(-4.8, 1.55, 3.85);
   waterMat.uniforms.uLampB.value.set(4.8, 1.55, 3.85);
   if (harborCraft) harborCraft.update(t);
+  if (quayEdge) quayEdge.update(t);
   quayMat.uniforms.uPointer.value.copy(pointerSmooth);
   harborPost.mistMat.uniforms.uTime.value = t;
   if (signalVolume) signalVolume.update(t, pulse, typeof harborWind !== 'undefined' ? harborWind : null);
@@ -4696,6 +4704,20 @@ if (params.get('shot') === 'batchpile') {
 if (params.get('shot') === 'batchdeck') {
   camera.position.set(2.4, 0.92, 3.15);
   controls.target.set(6.8, 0.48, 5.05);
+  controls.update();
+}
+if (params.get('shot') === 'edge' || params.get('shot') === 'edge-close' || params.get('shot') === 'edge-line') {
+  controls.enableDamping = false;
+  if (params.get('shot') === 'edge') {
+    camera.position.set(0, 1.55, 9.4);
+    controls.target.set(0, 0.35, 5.5);
+  } else if (params.get('shot') === 'edge-close') {
+    camera.position.set(2.4, 0.95, 6.7);
+    controls.target.set(3.2, 0.5, 5.45);
+  } else {
+    camera.position.set(-5.4, 1.35, 9.6);
+    controls.target.set(-6.6, 0.05, 11.2);
+  }
   controls.update();
 }
 

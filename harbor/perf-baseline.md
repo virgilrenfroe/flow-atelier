@@ -43,3 +43,23 @@ Same script, same path, default `?bench=1` (kit on). GPU is still llvmpipe.
 | JS heap | 25.5 MB | 26.4 MB |
 
 Desktop calls rose by about 40 because props are split into tiles, and this path sees most of those tiles. Triangles fell (about 14k desktop, 22k phone) because off-screen tiles drop out. Phone calls are slightly under the baseline. FPS did not move on this software GPU. The phone profile also caps instance counts at 45% of the desktop table, which is part of the triangle drop.
+
+## After quay edge (step 2)
+
+Same script, same path, kit on, quay-edge meshes included. GPU is still llvmpipe. `textures` is Three’s texture count. The only new image is the 128×64 paint/chip canvas.
+
+| | Desktop 1280×800 DPR 1 | Phone 390×844 DPR 1.5 |
+| --- | ---: | ---: |
+| Drawing buffer | 1280×800 | 585×1266 |
+| Average FPS | 3.9 | 5.4 |
+| Frames / elapsed | 20 / 5115 ms | 27 / 5012 ms |
+| Draw calls (mean) | 469 | 302 |
+| Draw calls (min–max) | 342–546 | 233–358 |
+| Triangles (mean) | 185,911 | 159,425 |
+| Triangles (min–max) | 169,588–197,336 | 149,524–169,516 |
+| Geometries | 238 | 188 |
+| Textures | 71 | 70 |
+| JS heap | 23.6 MB | 27.1 MB |
+| pixelRatio | 1 | 1.5 |
+
+Against the step-2 caps (desktop 490 calls / 200k tris / 71 textures / fps ≥ 2.9, phone 310 / 170k / 70 / fps ≥ 5.0, pixelRatio 1 and 1.5). Calls rose by about 19 desktop and 27 phone. Triangles stayed under the post-kit mean on desktop. Phone keeps all 6 mooring stations; piles, planks, fenders, and foam still follow the 45% table.
