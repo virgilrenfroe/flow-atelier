@@ -21,6 +21,11 @@ export const DESKTOP_BUDGETS = {
   weed: 12,
   pit: 12,
   planter: 10,
+  // Façade lane. `window` is one cap shared by glass, sill, lintel, and room card.
+  window: 400,
+  tank: 14,
+  hvac: 20,
+  vent: 28,
 };
 
 export const PHONE_BUDGETS = {};
