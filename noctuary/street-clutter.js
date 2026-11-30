@@ -9,6 +9,8 @@ import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { planStreetClutter } from "./street-clutter-plan.mjs";
 import { propJitter, mulberry32 } from "./prop-wear-geom.mjs";
 import { makeContactMesh, onWear2, wear2On } from "./prop-wear2.js";
+import { takeBudget } from "../harbor/kit/budgets.js";
+import { buildInstances } from "../harbor/kit/instances.js";
 
 const CELL = {
   manhole: [0, 0],
@@ -511,7 +513,17 @@ function centroid(list) {
   return { x: x / list.length, z: z / list.length };
 }
 
-export function mountStreetClutter({ scene, world, CANNON, atlasUrl, anchors, enabled }) {
+const KIT_SIZE = {
+  manhole: "tiny", inlet: "tiny", grate: "tiny", litter: "tiny", cardboard: "tiny",
+  bag: "tiny", weed: "tiny",
+  can: "small", hydrant: "small", pit: "small", planter: "small",
+  bench: "large", dumpster: "large",
+};
+const KIT_BUDGET = {
+  manhole: "drain", inlet: "drain", grate: "drain",
+};
+
+export function mountStreetClutter({ scene, world, CANNON, atlasUrl, anchors, enabled, kit }) {
   const wornPlan = planStreetClutter(anchors, { wear2: true });
   const classicPlan = planStreetClutter(anchors, { wear2: false });
   const root = new THREE.Group();
@@ -620,17 +632,96 @@ export function mountStreetClutter({ scene, world, CANNON, atlasUrl, anchors, en
     bag: 0.12, litter: 0.1, cardboard: 0.14, hydrant: 0.16, bench: 0.28,
     pit: 0.22, weed: 0.1, planter: 0.16,
   };
+  let kitOn = !!(kit && kit.enabled);
+
+  function buildKit(plan, worn) {
+    const group = new THREE.Group();
+    group.name = worn ? "harbor-kit-clutter" : "harbor-kit-clutter-classic";
+    const ordered = plan.items.slice().sort((a, b) => (b.hero ? 1 : 0) - (a.hero ? 1 : 0));
+    const kept = takeBudget(ordered, (it) => KIT_BUDGET[it.kind] || it.kind, kit.profile);
+    const byKind = {};
+    for (let i = 0; i < kept.length; i++) {
+      const it = kept[i];
+      if (!byKind[it.kind]) byKind[it.kind] = [];
+      byKind[it.kind].push(it);
+    }
+    const kinds = Object.keys(byKind);
+    const blobs = worn ? makeContactMesh(Math.max(1, kept.length)) : null;
+    let blobN = 0;
+    for (let k = 0; k < kinds.length; k++) {
+      const kind = kinds[k];
+      const list = byKind[kind];
+      const size = KIT_SIZE[kind] || "small";
+      const items = [];
+      for (let i = 0; i < list.length; i++) {
+        const it = list[i];
+        const j = worn ? propJitter(0xA11E, i + k * 23, it.kind) : null;
+        const scale = j ? Math.abs(j.scale) : 1;
+        const rng = mulberry32((0x71C + i * 17 + k * 131) >>> 0);
+        items.push({
+          x: it.x,
+          y: it.y + (it.rx ? 0.014 : 0),
+          z: it.z,
+          yaw: (it.yaw || 0) + (j ? j.yaw : 0),
+          tiltX: (it.rx || 0) + (j ? j.tiltX : 0),
+          tiltZ: j ? j.tiltZ : 0,
+          scale,
+          seed: rng(),
+          tint: worn
+            ? [0.9 + rng() * 0.1, 0.88 + rng() * 0.1, 0.84 + rng() * 0.1]
+            : [1, 1, 1],
+        });
+        if (blobs) {
+          const foot = (CLUTTER_SPEC_FOOT[kind] || 0.12) * 2.5 * scale;
+          dummy.position.set(it.x, it.y + 0.006, it.z);
+          dummy.rotation.set(0, (it.yaw || 0) + (j ? j.yaw : 0), 0);
+          dummy.scale.set(foot, 1, foot);
+          dummy.updateMatrix();
+          blobs.setMatrixAt(blobN++, dummy.matrix);
+        }
+      }
+      const built = buildInstances({
+        geometry: GEOS[kind](),
+        material: DECAL.has(kind) ? kit.decal : kit.opaque,
+        items,
+        tile: 8,
+        name: "kit-" + kind,
+        size,
+        shadows: size === "large",
+      });
+      for (let m = 0; m < built.meshes.length; m++) kit.lod.add(built.meshes[m]);
+      group.add(built.group);
+    }
+    if (blobs) {
+      blobs.count = blobN;
+      blobs.instanceMatrix.needsUpdate = true;
+      blobs.computeBoundingSphere();
+      group.add(blobs);
+    }
+    root.add(group);
+    return group;
+  }
+
   const wornGroup = build(wornPlan, true);
   const classicGroup = build(classicPlan, false);
+  const kitWorn = kit ? buildKit(wornPlan, true) : null;
+  const kitClassic = kit ? buildKit(classicPlan, false) : null;
   scene.add(root);
+
+  function applyVis() {
+    wornGroup.visible = on && wear && !kitOn;
+    classicGroup.visible = on && !wear && !kitOn;
+    if (kitWorn) kitWorn.visible = on && wear && kitOn;
+    if (kitClassic) kitClassic.visible = on && !wear && kitOn;
+  }
+  applyVis();
 
   function activePlan() {
     return wear ? wornPlan : classicPlan;
   }
 
   function syncBodies() {
-    wornGroup.visible = on && wear;
-    classicGroup.visible = on && !wear;
+    applyVis();
     if (!world) return;
     const lists = [wornBodies, classicBodies];
     for (let p = 0; p < lists.length; p++) {
@@ -670,6 +761,12 @@ export function mountStreetClutter({ scene, world, CANNON, atlasUrl, anchors, en
       return on;
     },
     toggle() { return state.setEnabled(!on); },
+    setKit(v) {
+      kitOn = !!v;
+      applyVis();
+      return kitOn;
+    },
+    get kitOn() { return kitOn; },
     frame(mode, camera, controls) {
       if (!camera || !controls) return;
       const plan = activePlan();
@@ -749,6 +846,14 @@ export function mountStreetClutter({ scene, world, CANNON, atlasUrl, anchors, en
         materials[i].uniforms.uAtlas.value = tex;
         materials[i].uniforms.uNormal.value = normal;
         materials[i].uniforms.uAtlasOn.value = 1;
+      }
+      if (kit && kit.opaque) {
+        kit.opaque.map = tex;
+        kit.decal.map = tex;
+        kit.opaque.emissiveMap = tex;
+        kit.decal.emissiveMap = tex;
+        kit.opaque.needsUpdate = true;
+        kit.decal.needsUpdate = true;
       }
       state.atlas = "street-clutter-packed";
     }, undefined, () => {

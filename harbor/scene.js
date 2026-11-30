@@ -1,12 +1,13 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { trackDisposable } from './dispose.js';
+import { pixelRatioFor } from './perf.js';
 
 // Renderer, camera, orbit, and night key. District geometry stays in main.js.
 export function createHarborScene({ freezeMotion, stillMode, tier }) {
 // ——— Renderer / scene ———
 const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(devicePixelRatio, tier.pixelRatioCap));
+renderer.setPixelRatio(pixelRatioFor(tier));
 renderer.info.autoReset = false;
 renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -14,6 +15,16 @@ renderer.toneMappingExposure = 1.05;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 if ('dithering' in renderer) renderer.dithering = false;
 document.body.prepend(renderer.domElement);
+renderer.domElement.addEventListener('webglcontextlost', (event) => {
+  event.preventDefault();
+  window.__harborContextLost = true;
+}, false);
+renderer.domElement.addEventListener('webglcontextrestored', () => {
+  window.__harborContextLost = false;
+  renderer.setPixelRatio(pixelRatioFor(tier));
+  renderer.setSize(innerWidth, innerHeight);
+  if (typeof window.__harborRender === 'function') window.__harborRender();
+}, false);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x05060a);

@@ -16,6 +16,7 @@ import { mountSignalVolume } from '../noctuary/a03-signal-volume.js';
 import { mountSignalHolo } from '../noctuary/i0x-signal-holo.js';
 import { mountStreetWalker } from '../noctuary/street-walker.js';
 import { mountStreetClutter } from '../noctuary/street-clutter.js';
+import { installHarborKit } from './kit/install.js';
 import { layoutAlong } from '../noctuary/prop-wear-geom.mjs';
 import {
   makeContactMesh, makeRig, onWear2, setWear2, varyMatrix, varyPoint, wear2On, wearUniform,
@@ -218,7 +219,8 @@ window.addEventListener('keydown', (e) => {
     window.dispatchEvent(new CustomEvent('noctuary-clutter-toggle'));
   }
   if (e.key === 'k' || e.key === 'K') {
-    setWear2(!wear2On());
+    if (e.shiftKey && window.__harborKit) window.__harborKit.toggle();
+    else setWear2(!wear2On());
   }
 });
 
@@ -4251,11 +4253,37 @@ let streetClutter = {
 };
 try {
   const { HARBOR_CRATE_DEFS, RUBE_PLATE, RUBE_GATE, RUBE_VESSEL } = harborPhysics;
-  streetClutter = mountStreetClutter({
+  const kitWanted = params.get('kit') !== '0' && params.get('kit') !== 'off';
+  installHarborKit({
+    renderer, scene, camera,
+    enabled: kitWanted,
+    pavementCols,
+    avoid: [
+      { x: RUBE_PLATE.x, z: RUBE_PLATE.z, r: 1.2 },
+      { x: RUBE_GATE.x, z: RUBE_GATE.z, r: 0.8 },
+      { x: signalGroup.position.x, z: signalGroup.position.z, r: 1.2 },
+      { x: RUBE_VESSEL.x, z: RUBE_VESSEL.z, r: 0.7 },
+      ...HARBOR_CRATE_DEFS.map((d) => ({ x: d.pos[0], z: d.pos[2], r: 0.7 })),
+    ],
+    bollards,
+    posts,
+    signals: [
+      { mesh: signalPoles, name: 'signal-poles' },
+      { mesh: signalBases, name: 'signal-bases' },
+      { mesh: signalArms, name: 'signal-arms' },
+      { mesh: signalHangers, name: 'signal-hangers' },
+      { mesh: signalHousings, name: 'signal-housings' },
+      { mesh: signalBacks, name: 'signal-backs' },
+      { mesh: signalVisors, name: 'signal-visors' },
+      { mesh: signalLenses, name: 'signal-lenses' },
+    ],
+    mountClutter(kit) {
+      streetClutter = mountStreetClutter({
     scene,
     world: harborPhysics.physWorld,
     CANNON,
     enabled: streetClutterOn,
+    kit,
     atlasUrl: new URL('street-clutter-atlas.png' + (location.protocol === 'file:' ? '' : '?v=clutter4'), atlasBase).href,
     anchors: {
       streetW: STREET_W,
@@ -4294,7 +4322,10 @@ try {
       ],
     },
   });
-  window.__streetClutter = streetClutter;
+      window.__streetClutter = streetClutter;
+      return streetClutter;
+    },
+  });
 } catch (err) {
   console.warn('Harbor street clutter skipped', err);
   window.__streetClutter = streetClutter;
@@ -4471,6 +4502,7 @@ bloomModeEl.textContent = freezeMotion ? 'off' : 'selective';
 
 
 function tick() {
+  if (document.hidden || window.__harborContextLost) return;
   renderer.info.reset();
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = freezeMotion ? 1.25 : clock.elapsedTime;
@@ -4551,6 +4583,7 @@ function tick() {
 
   // Quay physics props (cannon-es) — skip under RM / ?still=1
   if (typeof physStep === 'function') physStep();
+  if (window.__harborKit) window.__harborKit.update();
 
   if (!(citizen && (citizen.walking() || citizen.touring()))) controls.update();
   harborPost.renderFrame();
@@ -4572,8 +4605,11 @@ function tick() {
     });
   }
 
-  if (!stillMode && !benchHold) requestAnimationFrame(tick);
+  if (!stillMode && !benchHold && !document.hidden) requestAnimationFrame(tick);
 }
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !stillMode && !window.__harborContextLost) requestAnimationFrame(tick);
+});
 
 // Fixed-path probe for harbor/perf-baseline.mjs. ?bench=1 only.
 // Holding the loop lets the script own the clock; the district itself is unchanged.
@@ -4617,6 +4653,11 @@ if (params.has('bench')) {
   };
 }
 
+if (params.get('shot') === 'props' || params.get('shot') === 'kit') {
+  const frame = () => window.__frameClutter && window.__frameClutter('street');
+  frame();
+  setTimeout(frame, 500);
+}
 if (params.get('shot') === 'wear' || params.get('shot') === 'rust') {
   const mode = params.get('shot');
   const frame = () => window.__frameClutter && window.__frameClutter(mode);

@@ -6,6 +6,8 @@ import {
   bindPropWear, chamferGeometry, CM, contactMaterial, contactPlane,
   onWear2, wear2On, wearTintUniform,
 } from '../noctuary/prop-wear2.js';
+import { shouldSync } from './kit/dynamic.js';
+import { bindKitProgram } from './kit/materials.js';
 
 // Quay props, buoyancy, wind, shop glass, springs, pennants, and the Signal beacon.
 // Cannon world + collision slabs stay here so main.js can keep the district mesh.
@@ -60,6 +62,7 @@ const physHooks = {
 };
 
 function physSync(entry) {
+  if (!shouldSync(entry)) return;
   entry.mesh.position.copy(entry.body.position);
   entry.mesh.quaternion.copy(entry.body.quaternion);
   if (entry.contact && entry.halfExtents) {
@@ -266,7 +269,10 @@ window.__harborIron = {
 };
 const ironCache = location.protocol === 'file:' ? '' : '?v=iron1';
 const ironWearMats = [signalIron, signalVisorMat, ironMatStd, ironWarmStd, strandPostMat];
-for (let i = 0; i < ironWearMats.length; i++) bindPropWear(ironWearMats[i], 'iron');
+for (let i = 0; i < ironWearMats.length; i++) {
+  bindPropWear(ironWearMats[i], 'iron');
+  if (ironWearMats[i].isMeshStandardMaterial) bindKitProgram(ironWearMats[i]);
+}
 // Dedicated sheets replace Studio's street-atlas row-2 crop on props only.
 // The seed still runs; applyDedicatedPropWear puts these maps back on top.
 const dedicatedPropWear = { iron: null, crate: null };
