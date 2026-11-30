@@ -5,6 +5,7 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { onScope, trackDisposable } from './dispose.js';
+import { pixelRatioFor } from './perf.js';
 
 // Mist ping-pong FBO + selective bloom.
 // Sim resolution and bloom RT follow the perf tier. Exhibit stays 64² / bloom scale 1.
@@ -116,7 +117,7 @@ const mistMat = new THREE.ShaderMaterial({
   uniforms: {
     uTex: { value: fboRead.texture },
     uTime: { value: 0 },
-    uPixelRatio: { value: Math.min(devicePixelRatio, tier.pixelRatioCap) },
+    uPixelRatio: { value: pixelRatioFor(tier) },
   },
   transparent: true,
   depthWrite: false,
@@ -274,6 +275,7 @@ const resizeHooks = [];
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
+  renderer.setPixelRatio(pixelRatioFor(tier));
   renderer.setSize(innerWidth, innerHeight);
   applyPostTargets();
   for (let i = 0; i < resizeHooks.length; i++) resizeHooks[i]();

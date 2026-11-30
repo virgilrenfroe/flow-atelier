@@ -10,6 +10,7 @@ import {
   planStreetClutter,
   widerAnchors,
 } from "./street-clutter-plan.mjs";
+import { CM, buildChamferBox, propJitter } from "./prop-wear-geom.mjs";
 
 const ALLOWED = new Set(Object.keys(CLUTTER_SPEC));
 const CAP = {
@@ -43,8 +44,8 @@ function halfAcross(item) {
   return item.hz || CLUTTER_SPEC[item.kind].depth * 0.5;
 }
 
-function checkPlan(label, anchors) {
-  const plan = planStreetClutter(anchors);
+function checkPlan(label, anchors, opts) {
+  const plan = planStreetClutter(anchors, opts);
   assert(plan.total >= 24 && plan.total <= 80, `${label} total ${plan.total} outside 24–80`);
   assert(plan.live.streetW === anchors.streetW, `${label} live streetW`);
   assert(plan.live.sidewalkW === anchors.sidewalkW, `${label} live sidewalkW`);
@@ -88,6 +89,14 @@ function checkPlan(label, anchors) {
 
 const narrow = checkPlan("narrow", narrowAnchors());
 const wide = checkPlan("wide", widerAnchors());
+const classic = checkPlan("classic", narrowAnchors(), { wear2: false });
+const again = planStreetClutter(narrowAnchors());
+assert(
+  JSON.stringify(again.items.map((it) => [it.kind, it.x, it.z, it.yaw]))
+    === JSON.stringify(narrow.items.map((it) => [it.kind, it.x, it.z, it.yaw])),
+  "wear layout is not stable across calls"
+);
+assert(classic.total >= 24, "classic layout dropped props");
 
 assert(WIDER_CORRIDORS.streetW === 3.70, "wider STREET_W");
 assert(WIDER_CORRIDORS.sidewalkW === 0.78, "wider SIDEWALK_W");
@@ -142,6 +151,28 @@ assert(
 const png = fs.readFileSync(new URL("../06-intermediate-assets/street-clutter-atlas.png", import.meta.url));
 assert(png.readUInt32BE(16) === 2048 && png.readUInt32BE(20) === 2048, "atlas is not 2048²");
 assert(png[25] === 6, "atlas is not RGBA");
+
+const box = buildChamferBox(0.26, 0.24, 0.26, CM * 1.6);
+assert(box.chamfer >= CM - 1e-6 && box.chamfer <= CM * 2 + 1e-6, "chamfer left the 1–2 cm band");
+let minY = Infinity;
+let inward = 0;
+for (let i = 0; i < box.position.length; i += 3) {
+  minY = Math.min(minY, box.position[i + 1]);
+  const d = box.normal[i] * box.position[i]
+    + box.normal[i + 1] * box.position[i + 1]
+    + box.normal[i + 2] * box.position[i + 2];
+  if (d <= 1e-5) inward++;
+}
+assert(Math.abs(minY + 0.12) < 1e-4, "chamfer lifted the crate sole");
+assert(inward === 0, "chamfer normals point inward");
+for (let i = 0; i < 24; i++) {
+  const upright = propJitter(11, i, "can");
+  const flush = propJitter(11, i, "grate");
+  assert(upright.scale >= 0.9 && upright.scale <= 1.1, "scale left 5–10%");
+  const deg = Math.hypot(upright.tiltX, upright.tiltZ) * 180 / Math.PI;
+  assert(deg >= 0.99 && deg <= 3.01, "tilt left 1–3 degrees");
+  assert(flush.tiltX === 0 && flush.tiltZ === 0 && flush.scale > 0, "flush prop tilted");
+}
 
 if (failures.length) {
   console.error(failures.join("\n"));

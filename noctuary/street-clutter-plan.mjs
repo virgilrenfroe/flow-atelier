@@ -6,7 +6,11 @@
  * to the old 1.65 lane. WIDER_CORRIDORS records draft PR #31 (STREET_W 3.70,
  * SIDEWALK_W 0.78, QUAY_WALK_W 1.25, carriageway ~2.14) so the same planner
  * can be checked against that module without merging it.
+ *
+ * Default layout is the wear pass: seeded clumps near corners and doors,
+ * off the curb line. Pass { wear2: false } for the earlier even scatter.
  */
+import { mulberry32 } from "./prop-wear-geom.mjs";
 
 export const WIDER_CORRIDORS = {
   streetW: 3.70,
@@ -234,8 +238,10 @@ function quayItem(anchors, kind, x, z, yaw, extra) {
 
 /**
  * @param {object} anchors live Harbor street module + quay slab
+ * @param {{wear2?: boolean}} [opts] wear2 defaults on
  */
-export function planStreetClutter(anchors) {
+export function planStreetClutter(anchors, opts) {
+  const wear2 = !opts || opts.wear2 !== false;
   const a = anchors;
   const items = [];
   const bands = [];
@@ -287,43 +293,102 @@ export function planStreetClutter(anchors) {
   add(find(0, 1, "w"), "bench", 0.62, 0.22, {});
   add(find(4, 2, "e"), "bench", 0.40, 0.24, {});
 
-  // Sparse remainder. Step a prime through the other edges so life is uneven.
+  // Remainder. Wear clumps near corners and door-ish midpoints.
+  // Classic keeps the even prime step so ?wear2=0 can compare.
   const rest = bands.filter((b) => !(b.bx === 2 && b.bz === 0 && b.side === "n"));
-  const menu = [
-    ["can", 0.44, 0.40],
-    ["hydrant", 0.76, 0.80],
-    ["pit", 0.26, 0.50],
-    ["inlet", 0.18, 0.5],
-    ["grate", 0.62, 0.5],
-    ["weed", 0.70, 0.90],
-    ["litter", 0.38, 0.60],
-    ["bag", 0.48, 0.32],
-    ["manhole", 0.50, 0.5],
-    ["cardboard", 0.58, 0.34],
-    null, null, null,
-  ];
-  let placedRest = 0;
-  const restCap = 28;
-  for (let i = 0; i < rest.length && placedRest < restCap; i++) {
-    const slot = menu[(i * 5 + 2) % menu.length];
-    if (!slot) continue;
-    const band = rest[i];
-    // Skip the quay-edge north walk of the rube / signal blocks; the plate owns that corner.
-    if (band.bz === 0 && band.side === "n" && band.bx <= 1) continue;
-    const [kind, t, bias] = slot;
-    const extra = {};
-    if (kind === "litter" || (kind === "cardboard" && (i % 2) === 0)) {
-      extra.rx = kind === "litter" ? -Math.PI / 2 : -1.2;
-      extra.yawSpin = (i % 5) * 0.55;
-      if (kind === "cardboard") extra.lean = true;
+  if (!wear2) {
+    const menu = [
+      ["can", 0.44, 0.40],
+      ["hydrant", 0.76, 0.80],
+      ["pit", 0.26, 0.50],
+      ["inlet", 0.18, 0.5],
+      ["grate", 0.62, 0.5],
+      ["weed", 0.70, 0.90],
+      ["litter", 0.38, 0.60],
+      ["bag", 0.48, 0.32],
+      ["manhole", 0.50, 0.5],
+      ["cardboard", 0.58, 0.34],
+      null, null, null,
+    ];
+    let placedRest = 0;
+    const restCap = 28;
+    for (let i = 0; i < rest.length && placedRest < restCap; i++) {
+      const slot = menu[(i * 5 + 2) % menu.length];
+      if (!slot) continue;
+      const band = rest[i];
+      if (band.bz === 0 && band.side === "n" && band.bx <= 1) continue;
+      const [kind, t, bias] = slot;
+      const extra = {};
+      if (kind === "litter" || (kind === "cardboard" && (i % 2) === 0)) {
+        extra.rx = kind === "litter" ? -Math.PI / 2 : -1.2;
+        extra.yawSpin = (i % 5) * 0.55;
+        if (kind === "cardboard") extra.lean = true;
+      }
+      if (kind === "cardboard" && !extra.rx) extra.rx = -Math.PI / 2;
+      if (add(band, kind, t, bias, extra)) placedRest++;
     }
-    if (kind === "cardboard" && !extra.rx) extra.rx = -Math.PI / 2;
-    if (add(band, kind, t, bias, extra)) placedRest++;
+  } else {
+    const rng = mulberry32(0xC1A77E);
+    const menu = ["can", "hydrant", "pit", "inlet", "grate", "weed", "litter", "bag", "manhole", "cardboard"];
+    const soft = {
+      hydrant: 6, can: 8, manhole: 5, inlet: 8, grate: 6, bench: 6,
+      pit: 6, weed: 10, bag: 6, litter: 10, cardboard: 5, planter: 4, dumpster: 2,
+    };
+    const have = {};
+    for (let i = 0; i < items.length; i++) {
+      const k = items[i].kind;
+      have[k] = (have[k] || 0) + 1;
+    }
+    const order = rest.map((_, i) => i);
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const swap = order[i];
+      order[i] = order[j];
+      order[j] = swap;
+    }
+    let placedRest = 0;
+    const restCap = 26;
+    for (let n = 0; n < order.length && placedRest < restCap; n++) {
+      const band = rest[order[n]];
+      if (band.bz === 0 && band.side === "n" && band.bx <= 1) continue;
+      if (rng() < 0.36) continue;
+      const atCorner = rng() < 0.64;
+      const origin = atCorner ? (rng() < 0.5 ? 0.1 : 0.9) : (0.36 + rng() * 0.28);
+      const count = 1 + Math.floor(rng() * 3);
+      for (let k = 0; k < count && placedRest < restCap; k++) {
+        let kind = menu[Math.floor(rng() * menu.length)];
+        if ((have[kind] || 0) >= (soft[kind] || 8)) continue;
+        let bias = 0.22 + rng() * 0.46;
+        if (kind === "hydrant") bias = 0.55 + rng() * 0.22;
+        if (kind === "weed") bias = 0.7 + rng() * 0.22;
+        if (kind === "pit") bias = 0.28 + rng() * 0.32;
+        const extra = {};
+        if (kind === "litter" || kind === "cardboard") {
+          extra.rx = kind === "litter" || rng() < 0.55 ? -Math.PI / 2 : -1.15;
+          extra.yawSpin = (rng() - 0.5) * 1.2;
+          if (kind === "cardboard" && extra.rx < -1) extra.lean = true;
+        } else if (kind === "can" || kind === "bag") {
+          extra.yawSpin = (rng() - 0.5) * 1.1;
+        } else if (kind === "hydrant" || kind === "bench" || kind === "planter") {
+          extra.yawSpin = (rng() - 0.5) * 0.45;
+        }
+        let placed = false;
+        for (let attempt = 0; attempt < 4 && !placed; attempt++) {
+          const t = Math.min(0.94, Math.max(0.06, origin + (rng() - 0.5) * 0.14));
+          if (add(band, kind, t, bias, extra)) {
+            have[kind] = (have[kind] || 0) + 1;
+            placedRest++;
+            placed = true;
+          }
+        }
+      }
+    }
   }
 
   // Quay promenade — east of the plate, Signal, and crate cluster.
-  // Landward of the lantern posts, and a planter row between posts and bollards.
-  const quaySpots = [
+  // Landward of the lantern posts, and planters between posts and bollards.
+  const quayRng = mulberry32(0x0A17);
+  const quaySpots = wear2 ? [] : [
     ["bench", 6.15, 3.02, 0],
     ["bench", 8.55, 3.02, 0],
     ["bench", 9.85, 3.02, 0.04],
@@ -334,6 +399,24 @@ export function planStreetClutter(anchors) {
     ["litter", 7.10, 3.22, 0.8],
     ["weed", 5.55, 4.22, 0.3],
   ];
+  if (wear2) {
+    let x = 5.85;
+    let benches = 0;
+    while (benches < 3 && x < 10.15) {
+      quaySpots.push(["bench", x, 3.02 + (quayRng() - 0.5) * 0.08, (quayRng() - 0.5) * 0.28]);
+      x += 0.62 + quayRng() * 1.35;
+      benches++;
+    }
+    let px = 6.05;
+    let planters = 0;
+    while (planters < 4 && px < 10.2) {
+      quaySpots.push(["planter", px, 4.12 + (quayRng() - 0.5) * 0.05, quayRng() * 0.5]);
+      px += 0.48 + quayRng() * 0.85;
+      planters++;
+    }
+    quaySpots.push(["litter", 6.8 + quayRng() * 0.7, 3.2, quayRng()]);
+    quaySpots.push(["weed", 5.5 + quayRng() * 0.35, 4.2, quayRng()]);
+  }
   for (let i = 0; i < quaySpots.length; i++) {
     const [kind, x, z, yaw] = quaySpots[i];
     const extra = { quay: true };
@@ -360,6 +443,32 @@ export function planStreetClutter(anchors) {
     if (it.yawSpin) it.yaw += it.yawSpin;
     if (it.kind === "litter" || (it.kind === "cardboard" && it.rx == null)) {
       it.rx = -Math.PI / 2;
+    }
+  }
+
+  // Wear: break the curb-line alignment. Manhole centers and the hero
+  // hydrant's across inset stay put so the street module still tracks.
+  if (wear2) {
+    const rng = mulberry32(0x51E0D);
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind === "can" || it.kind === "bag" || it.kind === "dumpster") {
+        it.yaw += (rng() - 0.5) * 0.9;
+      } else if (it.kind === "hydrant" || it.kind === "bench" || it.kind === "planter" || it.kind === "pit") {
+        it.yaw += (rng() - 0.5) * 0.36;
+      }
+      const along = it.acrossAxis === "z" ? "x" : "z";
+      it[along] += (rng() - 0.5) * (it.hero ? 0.08 : 0.2);
+      if (it.surface === "sidewalk" && it.kind !== "hydrant" && it.solid) {
+        const axis = it.acrossAxis;
+        const half = it.hz || 0.08;
+        const lo = it.acrossLo + half;
+        const hi = it.acrossHi - half;
+        if (hi > lo) {
+          const nudged = it[axis] + (rng() - 0.62) * 0.055;
+          it[axis] = Math.min(hi, Math.max(lo, nudged));
+        }
+      }
     }
   }
 

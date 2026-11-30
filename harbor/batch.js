@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import * as CANNON from 'cannon-es';
 import { live } from './live.js';
+import { wearTintUniform } from '../noctuary/prop-wear2.js';
 
 // Basin / pier clutter. Heterogeneous cleats, rings, bitts, fenders, piles,
 // barrels, and rope share four BatchedMesh material batches. Instanced
@@ -475,6 +476,9 @@ export function installBasinClutter(deps) {
     ironWearMats.push(basinIronMat);
     basinTimberMat = crateWearMat.clone();
     basinTimberMat.name = 'basin-timber';
+    basinTimberMat.onBeforeRender = () => {
+      wearTintUniform.value.setRGB(1, 1, 1);
+    };
     syncBasinBatchWear();
 
     const cleatGeo = basinMakeCleat();

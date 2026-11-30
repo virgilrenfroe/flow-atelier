@@ -16,6 +16,11 @@ import { mountSignalVolume } from '../noctuary/a03-signal-volume.js';
 import { mountSignalHolo } from '../noctuary/i0x-signal-holo.js';
 import { mountStreetWalker } from '../noctuary/street-walker.js';
 import { mountStreetClutter } from '../noctuary/street-clutter.js';
+import { installHarborKit } from './kit/install.js';
+import { layoutAlong } from '../noctuary/prop-wear-geom.mjs';
+import {
+  makeContactMesh, makeRig, onWear2, setWear2, varyMatrix, varyPoint, wear2On, wearUniform,
+} from '../noctuary/prop-wear2.js';
 
 const harborLoad = createHarborLoad();
 
@@ -28,6 +33,8 @@ function publishHarborMode(prev) {
 }
 
 const params = new URLSearchParams(location.search);
+const wear2Param = params.get('wear2');
+setWear2(wear2Param !== '0' && wear2Param !== 'off');
 let debugMode = params.has('debug'); // ?debug or ?debug=1; D toggles
 const ROOM_FACE_NAMES = ['living','kitchen','master','study','kids','dining','den'];
 const stillMode = params.has('still');
@@ -210,6 +217,10 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.key === 'l' || e.key === 'L') {
     window.dispatchEvent(new CustomEvent('noctuary-clutter-toggle'));
+  }
+  if (e.key === 'k' || e.key === 'K') {
+    if (e.shiftKey && window.__harborKit) window.__harborKit.toggle();
+    else setWear2(!wear2On());
   }
 });
 
@@ -2450,7 +2461,7 @@ for (let n = 0; n < signalCorners.length; n++) {
       signalColor.setHex(SIGNAL_LAMP_OFF[k]);
       signalLenses.setColorAt(vi, signalColor);
       const li = n * 2 + h;
-      signalLampHome[k].push({ x: lx, y: ly, z: lz, phase: head.phase, color: k, index: li });
+      signalLampHome[k].push({ x: lx, y: ly, z: lz, phase: head.phase, color: k, index: li, rig: n });
       signalSet(signalLit[k], li, lx, -40, lz, 0, 0.001, 0.001, 0.001);
     }
   }
@@ -2470,6 +2481,103 @@ for (let n = 0; n < signalCorners.length; n++) {
 
 for (let i = 0; i < signalMeshes.length; i++) signalMeshes[i].instanceMatrix.needsUpdate = true;
 if (signalLenses.instanceColor) signalLenses.instanceColor.needsUpdate = true;
+
+const signalStatic = [
+  signalPoles, signalBases, signalArms, signalHangers, signalHousings, signalBacks, signalVisors, signalLenses,
+];
+const signalMatrix = new THREE.Matrix4();
+const signalVaried = new THREE.Matrix4();
+const signalPoint = new THREE.Vector3();
+
+function copyHomes(source) {
+  return source.map((row) => row.map((h) => ({ x: h.x, y: h.y, z: h.z, rig: h.rig, index: h.index, phase: h.phase, color: h.color })));
+}
+function writeHomes(stored) {
+  for (let k = 0; k < stored.length; k++) {
+    for (let i = 0; i < stored[k].length; i++) {
+      signalLampHome[k][i].x = stored[k][i].x;
+      signalLampHome[k][i].y = stored[k][i].y;
+      signalLampHome[k][i].z = stored[k][i].z;
+    }
+  }
+}
+function snapshotMesh(mesh) {
+  const out = [];
+  const count = mesh.count || 0;
+  for (let i = 0; i < count; i++) {
+    mesh.getMatrixAt(i, signalMatrix);
+    out.push(signalMatrix.clone());
+  }
+  return out;
+}
+function applySnapshot(mesh, frames) {
+  for (let i = 0; i < frames.length; i++) mesh.setMatrixAt(i, frames[i]);
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.computeBoundingSphere) mesh.computeBoundingSphere();
+}
+
+const signalClassic = {
+  meshes: signalStatic.map(snapshotMesh),
+  homes: copyHomes(signalLampHome),
+  lights: signalRigs.map((r) => r.light.position.clone()),
+};
+{
+  for (let n = 0; n < signalCorners.length; n++) {
+    const corner = signalCorners[n];
+    const rig = makeRig(corner.poleX, corner.poleZ, 0x51A600 + n * 17);
+    const awayX = corner.poleX - corner.cross.x;
+    const awayZ = corner.poleZ - corner.cross.z;
+    const len = Math.hypot(awayX, awayZ) || 1;
+    const dist = 0.045 + ((n * 17) % 5) * 0.008;
+    const side = ((n % 2) ? -1 : 1) * 0.03;
+    rig.shiftX = (awayX / len) * dist + (-awayZ / len) * side;
+    rig.shiftZ = (awayZ / len) * dist + (awayX / len) * side;
+    const touch = (mesh, index) => {
+      mesh.getMatrixAt(index, signalMatrix);
+      varyMatrix(signalMatrix, rig, signalVaried);
+      mesh.setMatrixAt(index, signalVaried);
+    };
+    touch(signalPoles, n);
+    touch(signalBases, n);
+    touch(signalArms, n);
+    for (let h = 0; h < 2; h++) {
+      touch(signalHangers, n * 2 + h);
+      touch(signalHousings, n * 2 + h);
+      touch(signalBacks, n * 2 + h);
+    }
+    for (let k = 0; k < 6; k++) {
+      touch(signalVisors, n * 6 + k);
+      touch(signalLenses, n * 6 + k);
+    }
+    for (let k = 0; k < signalLampHome.length; k++) {
+      for (let i = 0; i < signalLampHome[k].length; i++) {
+        const home = signalLampHome[k][i];
+        if (home.rig !== n) continue;
+        varyPoint(home.x, home.y, home.z, rig, signalPoint);
+        home.x = signalPoint.x;
+        home.y = signalPoint.y;
+        home.z = signalPoint.z;
+      }
+    }
+    varyPoint(signalRigs[n].light.position.x, signalRigs[n].light.position.y, signalRigs[n].light.position.z, rig, signalPoint);
+    signalRigs[n].light.position.copy(signalPoint);
+  }
+  for (let i = 0; i < signalStatic.length; i++) {
+    signalStatic[i].instanceMatrix.needsUpdate = true;
+    signalStatic[i].computeBoundingSphere();
+  }
+}
+const signalWorn = {
+  meshes: signalStatic.map(snapshotMesh),
+  homes: copyHomes(signalLampHome),
+  lights: signalRigs.map((r) => r.light.position.clone()),
+};
+function applySignalPose(pose) {
+  for (let i = 0; i < signalStatic.length; i++) applySnapshot(signalStatic[i], pose.meshes[i]);
+  writeHomes(pose.homes);
+  for (let i = 0; i < signalRigs.length; i++) signalRigs[i].light.position.copy(pose.lights[i]);
+}
+if (!wear2On()) applySignalPose(signalClassic);
 
 function updateTrafficSignals(t) {
   if (!signalRigs.length) return;
@@ -3302,6 +3410,7 @@ const furnMat = new THREE.ShaderMaterial({
     uIronOn: { value: 0 },
     // quay-iron-atlas.png column. 0 pole · 1 bollard. Instanced posts override this.
     uCell: { value: 1 },
+    uWear2: wearUniform,
   },
   vertexShader: /* glsl */`
     varying vec3 vColor;
@@ -3331,6 +3440,7 @@ const furnMat = new THREE.ShaderMaterial({
     uniform sampler2D uIron;
     uniform float uIronOn;
     uniform float uCell;
+    uniform float uWear2;
     void main(){
       vec3 N = normalize(vNormalW);
       float ndl = clamp(dot(N, normalize(vec3(0.4, 0.85, 0.25))), 0.15, 1.0);
@@ -3341,6 +3451,31 @@ const furnMat = new THREE.ShaderMaterial({
       vec3 photo = texture2D(uIron, vec2((u + uCell) * 0.25, v)).rgb;
       vec3 worn = photo * (0.72 + 0.55 * ndl);
       vec3 body = mix(plain, worn, uIronOn);
+      if (uWear2 > 0.5 && uIronOn > 0.5) {
+        vec3 lin = pow(max(photo, vec3(0.0)), vec3(2.2));
+        float luma = dot(lin, vec3(0.30, 0.59, 0.11));
+        float crevice = smoothstep(0.40, 0.05, luma);
+        float curv = clamp(length(fwidth(N)) * 22.0, 0.0, 1.0);
+        float orange = smoothstep(0.03, 0.16, lin.r - lin.b) * smoothstep(0.04, 0.18, lin.g);
+        float drip = smoothstep(0.70, 0.08, fract(vWorldPos.y * 2.3 + vColor.r * 4.0));
+        drip *= smoothstep(0.72, 0.94, fract(sin(floor(vWorldPos.x * 6.0) * 17.1) * 43758.0));
+        float rust = clamp(orange * (0.45 + crevice) + drip * 0.8, 0.0, 1.0);
+        float chip = smoothstep(0.22, 0.75, curv);
+        rust *= 1.0 - chip * 0.35;
+        float sat = max(photo.r, max(photo.g, photo.b)) - min(photo.r, min(photo.g, photo.b));
+        float grey = 1.0 - smoothstep(0.06, 0.2, sat);
+        float metal = clamp(grey * (1.0 - rust) + chip * (1.0 - rust) * 0.65, 0.0, 1.0);
+        body = worn;
+        body *= mix(1.0, 0.62, crevice);
+        body = mix(body, body * vec3(1.25, 0.72, 0.42), rust * 0.45);
+        float rough = mix(0.45, 0.9, crevice);
+        rough = mix(rough, 0.82, rust);
+        rough = mix(rough, 0.28, chip * metal);
+        vec3 Vv = normalize(cameraPosition - vWorldPos);
+        vec3 Hv = normalize(normalize(vec3(0.4, 0.85, 0.25)) + Vv);
+        float spec = pow(clamp(dot(N, Hv), 0.0, 1.0), mix(12.0, 48.0, 1.0 - rough)) * (1.0 - rough);
+        body += vec3(0.53, 0.54, 0.55) * spec * metal * 0.35;
+      }
       // iron rim / cap highlight
       float cap = smoothstep(0.82, 0.95, vUv.y);
       body += vec3(0.15, 0.16, 0.2) * cap * (1.0 - uIronOn * 0.65);
@@ -3355,6 +3490,8 @@ ironStub.needsUpdate = true;
 furnMat.uniforms.uIron.value = ironStub;
 const bollards = new THREE.InstancedMesh(bollardGeo, furnMat, FURN_COUNT);
 const quayPostMat = furnMat.clone();
+quayPostMat.uniforms.uWear2 = wearUniform;
+furnMat.uniforms.uWear2 = wearUniform;
 quayPostMat.uniforms.uCell.value = 0;
 // Bollards keep the rim highlight. On posts it is a pale band on the upper
 // shaft, and it reads as a bright collar where the lantern meets the crown.
@@ -3367,38 +3504,90 @@ quayPostMat.needsUpdate = true;
 const posts = new THREE.InstancedMesh(postGeo, quayPostMat, 18);
 const iron = new THREE.Color(0x2a2e3a);
 const ironWarm = new THREE.Color(0x3a3228);
-let fi = 0;
-for (let i = 0; i < FURN_COUNT; i++) {
-  const x = -10.5 + i * 0.62 + (Math.random() - 0.5) * 0.08;
-  const z = 4.55 + (i % 2) * 0.35 + (Math.random() - 0.5) * 0.12;
-  dummy.position.set(x, 0.04, z);
-  dummy.scale.set(1, 0.85 + Math.random() * 0.35, 1);
-  dummy.rotation.set(0, Math.random() * 0.4, 0);
-  dummy.updateMatrix();
-  bollards.setMatrixAt(i, dummy.matrix);
-  bollards.setColorAt(i, Math.random() > 0.35 ? iron : ironWarm);
+const BOLLARD_AVOID = [
+  { x: -3.6, z: 4.55, r: 0.3 },
+  { x: -1.2, z: 4.7, r: 0.3 },
+  { x: 1.8, z: 4.5, r: 0.3 },
+  { x: 4.2, z: 4.65, r: 0.3 },
+];
+const POST_AVOID = [
+  { x: -5.4, z: 3.85, r: 0.42 },
+  { x: 2.4, z: 3.85, r: 0.42 },
+];
+const bollardLayout = {
+  classic: layoutAlong(FURN_COUNT, 'classic', 0xB011, {
+    x0: -10.5, x1: 11.2, z0: 4.48, z1: 4.9,
+    sy0: 0.88, syStep: 0.06, minDist: 0.3,
+  }),
+  wear: layoutAlong(FURN_COUNT, 'wear', 0xB011, {
+    x0: -10.6, x1: 10.8, z0: 4.4, z1: 4.95,
+    sy0: 0.86, syStep: 0.05, minDist: 0.36, radius: 0.5, clumps: 6,
+    kind: 'can', avoid: BOLLARD_AVOID,
+  }),
+};
+const postLayout = {
+  classic: layoutAlong(18, 'classic', 0xF057, {
+    x0: -10, x1: 10.4, z0: 3.78, z1: 3.98,
+    sy0: 0.92, syStep: 0.05, minDist: 0.4,
+  }),
+  wear: layoutAlong(18, 'wear', 0xF057, {
+    x0: -10.2, x1: 10.4, z0: 3.7, z1: 4.08,
+    sy0: 0.9, syStep: 0.045, minDist: 0.42, radius: 0.46, clumps: 5,
+    kind: 'can', avoid: POST_AVOID,
+  }),
+};
+
+function crownOf(p) {
+  const s = Math.abs(p.scale || 1);
+  const h = 1.35 * (p.sy || 1) * s;
+  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(p.tiltX || 0, p.yaw || 0, p.tiltZ || 0, 'YXZ'));
+  const top = new THREE.Vector3(0, h, 0).applyQuaternion(q);
+  return { x: p.x + top.x, z: p.z + top.z, y: 0.04 + top.y, q, s };
 }
-bollards.instanceMatrix.needsUpdate = true;
-if (bollards.instanceColor) bollards.instanceColor.needsUpdate = true;
+
+function writeBollardList(list) {
+  for (let i = 0; i < list.length; i++) {
+    const p = list[i];
+    const s = Math.abs(p.scale || 1);
+    dummy.position.set(p.x, 0.04, p.z);
+    dummy.rotation.order = 'YXZ';
+    dummy.rotation.set(p.tiltX || 0, p.yaw || 0, p.tiltZ || 0);
+    dummy.scale.set(s, (p.sy || 1) * s, s);
+    dummy.updateMatrix();
+    bollards.setMatrixAt(i, dummy.matrix);
+    bollards.setColorAt(i, i % 3 === 0 ? ironWarm : iron);
+  }
+  bollards.count = list.length;
+  bollards.instanceMatrix.needsUpdate = true;
+  if (bollards.instanceColor) bollards.instanceColor.needsUpdate = true;
+  bollards.computeBoundingSphere();
+}
+
+function writePostList(list) {
+  const anchors = [];
+  for (let i = 0; i < list.length; i++) {
+    const p = list[i];
+    const s = Math.abs(p.scale || 1);
+    dummy.position.set(p.x, 0.04, p.z);
+    dummy.rotation.order = 'YXZ';
+    dummy.rotation.set(p.tiltX || 0, p.yaw || 0, p.tiltZ || 0);
+    dummy.scale.set(s, (p.sy || 1) * s, s);
+    dummy.updateMatrix();
+    posts.setMatrixAt(i, dummy.matrix);
+    posts.setColorAt(i, iron);
+    anchors.push(crownOf(p));
+  }
+  posts.count = list.length;
+  posts.instanceMatrix.needsUpdate = true;
+  if (posts.instanceColor) posts.instanceColor.needsUpdate = true;
+  posts.computeBoundingSphere();
+  return anchors;
+}
+
+let quayPostAnchor = writePostList(wear2On() ? postLayout.wear : postLayout.classic);
+writeBollardList(wear2On() ? bollardLayout.wear : bollardLayout.classic);
 bollards.frustumCulled = false;
 scene.add(bollards);
-
-const quayPostAnchor = [];
-for (let i = 0; i < 18; i++) {
-  const x = -10 + i * 1.2 + (Math.random() - 0.5) * 0.15;
-  const z = 3.85 + (Math.random() - 0.5) * 0.2;
-  const sy = 0.9 + Math.random() * 0.25;
-  dummy.position.set(x, 0.04, z);
-  dummy.scale.set(1, sy, 1);
-  dummy.rotation.set(0, 0, 0);
-  dummy.updateMatrix();
-  posts.setMatrixAt(i, dummy.matrix);
-  posts.setColorAt(i, iron);
-  // Cylinder is translated so its top sits at local y = 1.35 before instance scale.
-  quayPostAnchor.push({ x, z, top: 0.04 + 1.35 * sy });
-}
-posts.instanceMatrix.needsUpdate = true;
-if (posts.instanceColor) posts.instanceColor.needsUpdate = true;
 posts.frustumCulled = false;
 scene.add(posts);
 
@@ -3831,18 +4020,24 @@ lanternGlow.userData.lanternAir = true;
 lanternBulb.layers.enable(BLOOM_LAYER);
 lanternFilament.layers.enable(BLOOM_LAYER);
 lanternGlass.layers.enable(BLOOM_LAYER);
-for (let i = 0; i < LANTERN_N; i++) {
-  const post = quayPostAnchor[i];
-  const s = 0.85 + (i % 3) * 0.08;
-  // 1.5mm bite: the collar covers the crown without the cage sinking into the pole.
-  const y = post.top - 0.0015 - LANTERN_FOOT_Y * s;
-  dummy.position.set(post.x, y, post.z);
-  dummy.scale.setScalar(s);
-  dummy.rotation.set(0, 0, 0);
-  dummy.updateMatrix();
-  lanterns.setMatrixAt(i, dummy.matrix);
-  lanternGlass.setColorAt(i, i % 3 === 0 ? lampCool : lampWarm);
+function writeLanternAnchors(anchors) {
+  for (let i = 0; i < LANTERN_N; i++) {
+    const post = anchors[i];
+    const s = 0.85 + (i % 3) * 0.08;
+    // 1.5mm bite: the collar covers the crown without the cage sinking into the pole.
+    const y = post.y - 0.0015 - LANTERN_FOOT_Y * s;
+    dummy.position.set(post.x, y, post.z);
+    dummy.quaternion.copy(post.q);
+    dummy.scale.setScalar(s);
+    dummy.updateMatrix();
+    lanterns.setMatrixAt(i, dummy.matrix);
+    lanternGlass.setColorAt(i, i % 3 === 0 ? lampCool : lampWarm);
+  }
+  lanterns.instanceMatrix.needsUpdate = true;
+  lanternTintAttr.needsUpdate = true;
+  lanterns.computeBoundingSphere();
 }
+writeLanternAnchors(quayPostAnchor);
 lanterns.instanceMatrix.needsUpdate = true;
 lanternTintAttr.needsUpdate = true;
 
@@ -3926,6 +4121,98 @@ const {
   signalChip, signalGroup, signalMat, signalWorld, tipGlow,
   pennantSyncCloth, physStep,
 } = harborPhysics;
+
+function nearIron(x, z, points) {
+  for (let i = 0; i < points.length; i++) {
+    const dx = x - points[i].x;
+    const dz = z - points[i].z;
+    if (dx * dx + dz * dz < points[i].r * points[i].r) return true;
+  }
+  return false;
+}
+function punchIronHide(mesh, points) {
+  const m = new THREE.Matrix4();
+  const p = new THREE.Vector3();
+  for (let i = 0; i < mesh.count; i++) {
+    mesh.getMatrixAt(i, m);
+    p.setFromMatrixPosition(m);
+    if (!nearIron(p.x, p.z, points)) continue;
+    dummy.position.copy(p);
+    dummy.scale.set(0.001, 0.001, 0.001);
+    dummy.rotation.set(0, 0, 0);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(i, dummy.matrix);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+}
+const ironHidePts = harborPhysics.ironHide;
+const quayActive = {
+  bollards: snapshotMesh(bollards),
+  posts: snapshotMesh(posts),
+  lanterns: snapshotMesh(lanterns),
+};
+const quayOtherKey = wear2On() ? 'classic' : 'wear';
+writeBollardList(bollardLayout[quayOtherKey]);
+writeLanternAnchors(writePostList(postLayout[quayOtherKey]));
+punchIronHide(bollards, ironHidePts.bollards);
+punchIronHide(posts, ironHidePts.posts);
+punchIronHide(lanterns, ironHidePts.posts);
+const quayOther = {
+  bollards: snapshotMesh(bollards),
+  posts: snapshotMesh(posts),
+  lanterns: snapshotMesh(lanterns),
+};
+applySnapshot(bollards, quayActive.bollards);
+applySnapshot(posts, quayActive.posts);
+applySnapshot(lanterns, quayActive.lanterns);
+const quayPose = {
+  wear: wear2On() ? quayActive : quayOther,
+  classic: wear2On() ? quayOther : quayActive,
+};
+const ironContact = makeContactMesh(64);
+ironContact.name = 'quay-iron-contact';
+scene.add(ironContact);
+function fillIronContact(on) {
+  const bList = on ? bollardLayout.wear : bollardLayout.classic;
+  const pList = on ? postLayout.wear : postLayout.classic;
+  const pose = on ? signalWorn : signalClassic;
+  let n = 0;
+  const put = (x, y, z, r) => {
+    if (n >= 64) return;
+    dummy.position.set(x, y, z);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.set(r, 1, r);
+    dummy.updateMatrix();
+    ironContact.setMatrixAt(n++, dummy.matrix);
+  };
+  for (let i = 0; i < bList.length; i++) {
+    if (nearIron(bList[i].x, bList[i].z, ironHidePts.bollards)) continue;
+    put(bList[i].x, 0.05, bList[i].z, 0.26 * Math.abs(bList[i].scale || 1));
+  }
+  for (let i = 0; i < pList.length; i++) {
+    if (nearIron(pList[i].x, pList[i].z, ironHidePts.posts)) continue;
+    put(pList[i].x, 0.048, pList[i].z, 0.18 * Math.abs(pList[i].scale || 1));
+  }
+  for (let i = 0; i < pose.meshes[0].length; i++) {
+    const v = new THREE.Vector3().setFromMatrixPosition(pose.meshes[0][i]);
+    put(v.x, 0.02, v.z, 0.22);
+  }
+  ironContact.count = n;
+  ironContact.instanceMatrix.needsUpdate = true;
+  ironContact.computeBoundingSphere();
+  ironContact.visible = !!on;
+}
+fillIronContact(wear2On());
+onWear2((on) => {
+  const next = on ? quayPose.wear : quayPose.classic;
+  applySnapshot(bollards, next.bollards);
+  applySnapshot(posts, next.posts);
+  applySnapshot(lanterns, next.lanterns);
+  applySignalPose(on ? signalWorn : signalClassic);
+  fillIronContact(on);
+  updateTrafficSignals(freezeMotion ? 1.25 : 0);
+});
+
 installBasinClutter({
   renderer, scene, camera,
   faceTop, SEAWALL_Z, FURN_COUNT, bollards, harborMerge,
@@ -3966,11 +4253,37 @@ let streetClutter = {
 };
 try {
   const { HARBOR_CRATE_DEFS, RUBE_PLATE, RUBE_GATE, RUBE_VESSEL } = harborPhysics;
-  streetClutter = mountStreetClutter({
+  const kitWanted = params.get('kit') !== '0' && params.get('kit') !== 'off';
+  installHarborKit({
+    renderer, scene, camera,
+    enabled: kitWanted,
+    pavementCols,
+    avoid: [
+      { x: RUBE_PLATE.x, z: RUBE_PLATE.z, r: 1.2 },
+      { x: RUBE_GATE.x, z: RUBE_GATE.z, r: 0.8 },
+      { x: signalGroup.position.x, z: signalGroup.position.z, r: 1.2 },
+      { x: RUBE_VESSEL.x, z: RUBE_VESSEL.z, r: 0.7 },
+      ...HARBOR_CRATE_DEFS.map((d) => ({ x: d.pos[0], z: d.pos[2], r: 0.7 })),
+    ],
+    bollards,
+    posts,
+    signals: [
+      { mesh: signalPoles, name: 'signal-poles' },
+      { mesh: signalBases, name: 'signal-bases' },
+      { mesh: signalArms, name: 'signal-arms' },
+      { mesh: signalHangers, name: 'signal-hangers' },
+      { mesh: signalHousings, name: 'signal-housings' },
+      { mesh: signalBacks, name: 'signal-backs' },
+      { mesh: signalVisors, name: 'signal-visors' },
+      { mesh: signalLenses, name: 'signal-lenses' },
+    ],
+    mountClutter(kit) {
+      streetClutter = mountStreetClutter({
     scene,
     world: harborPhysics.physWorld,
     CANNON,
     enabled: streetClutterOn,
+    kit,
     atlasUrl: new URL('street-clutter-atlas.png' + (location.protocol === 'file:' ? '' : '?v=clutter4'), atlasBase).href,
     anchors: {
       streetW: STREET_W,
@@ -4009,7 +4322,10 @@ try {
       ],
     },
   });
-  window.__streetClutter = streetClutter;
+      window.__streetClutter = streetClutter;
+      return streetClutter;
+    },
+  });
 } catch (err) {
   console.warn('Harbor street clutter skipped', err);
   window.__streetClutter = streetClutter;
@@ -4186,6 +4502,7 @@ bloomModeEl.textContent = freezeMotion ? 'off' : 'selective';
 
 
 function tick() {
+  if (document.hidden || window.__harborContextLost) return;
   renderer.info.reset();
   const dt = Math.min(clock.getDelta(), 0.05);
   const t = freezeMotion ? 1.25 : clock.elapsedTime;
@@ -4266,6 +4583,7 @@ function tick() {
 
   // Quay physics props (cannon-es) — skip under RM / ?still=1
   if (typeof physStep === 'function') physStep();
+  if (window.__harborKit) window.__harborKit.update();
 
   if (!(citizen && (citizen.walking() || citizen.touring()))) controls.update();
   harborPost.renderFrame();
@@ -4287,9 +4605,65 @@ function tick() {
     });
   }
 
-  if (!stillMode) requestAnimationFrame(tick);
+  if (!stillMode && !benchHold && !document.hidden) requestAnimationFrame(tick);
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && !stillMode && !window.__harborContextLost) requestAnimationFrame(tick);
+});
+
+// Fixed-path probe for harbor/perf-baseline.mjs. ?bench=1 only.
+// Holding the loop lets the script own the clock; the district itself is unchanged.
+let benchHold = false;
+if (params.has('bench')) {
+  const benchSize = new THREE.Vector2();
+  const gl = renderer.getContext();
+  const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+  const gpu = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : '';
+  window.__harborBench = {
+    gpu,
+    ready: true,
+    hold() { benchHold = true; },
+    release() {
+      benchHold = false;
+      if (!stillMode && !document.hidden) requestAnimationFrame(tick);
+    },
+    place(px, py, pz, tx, ty, tz) {
+      camera.position.set(px, py, pz);
+      controls.target.set(tx, ty, tz);
+      controls.enableDamping = false;
+      controls.update();
+    },
+    frame() {
+      tick();
+      const info = renderer.info;
+      const mem = info.memory || {};
+      renderer.getDrawingBufferSize(benchSize);
+      const heap = performance.memory ? performance.memory.usedJSHeapSize : 0;
+      return {
+        calls: info.render.calls,
+        triangles: info.render.triangles,
+        geometries: mem.geometries || 0,
+        textures: mem.textures || 0,
+        heap,
+        pixelRatio: renderer.getPixelRatio(),
+        width: benchSize.x,
+        height: benchSize.y,
+      };
+    },
+  };
 }
 
+if (params.get('shot') === 'props' || params.get('shot') === 'kit') {
+  const frame = () => window.__frameClutter && window.__frameClutter('street');
+  frame();
+  setTimeout(frame, 500);
+}
+if (params.get('shot') === 'wear' || params.get('shot') === 'rust') {
+  const mode = params.get('shot');
+  const frame = () => window.__frameClutter && window.__frameClutter(mode);
+  frame();
+  setTimeout(frame, 400);
+}
 if (params.get('shot') === 'signal') {
   camera.position.set(-3.4, 2.55, 8.1);
   controls.target.set(-6.5, 3.55, 3.2);
@@ -4325,7 +4699,7 @@ if (params.get('shot') === 'batchdeck') {
   controls.update();
 }
 
-window.__harborRender = () => harborPost.renderFrame();
+window.__harborRender = () => tick();
 
 if (stillMode) {
   let n = 0;

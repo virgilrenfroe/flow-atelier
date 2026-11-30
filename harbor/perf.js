@@ -36,6 +36,14 @@ export const FBO_TIERS = {
   },
 };
 
+export function pixelRatioFor(tier) {
+  const phone = typeof matchMedia === 'function'
+    && matchMedia('(max-width: 720px), (pointer: coarse)').matches;
+  const cap = phone ? Math.min(1.5, tier.pixelRatioCap) : tier.pixelRatioCap;
+  const dpr = typeof devicePixelRatio === 'number' ? devicePixelRatio : 1;
+  return Math.min(dpr, cap);
+}
+
 export function resolveFboTier(params) {
   const q = (params.get('perf') || params.get('fbo') || '').toLowerCase();
   if (q === 'lean' || q === 'low' || q === '1') return FBO_TIERS.lean;
