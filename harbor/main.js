@@ -4572,7 +4572,49 @@ function tick() {
     });
   }
 
-  if (!stillMode) requestAnimationFrame(tick);
+  if (!stillMode && !benchHold) requestAnimationFrame(tick);
+}
+
+// Fixed-path probe for harbor/perf-baseline.mjs. ?bench=1 only.
+// Holding the loop lets the script own the clock; the district itself is unchanged.
+let benchHold = false;
+if (params.has('bench')) {
+  const benchSize = new THREE.Vector2();
+  const gl = renderer.getContext();
+  const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+  const gpu = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : '';
+  window.__harborBench = {
+    gpu,
+    ready: true,
+    hold() { benchHold = true; },
+    release() {
+      benchHold = false;
+      if (!stillMode && !document.hidden) requestAnimationFrame(tick);
+    },
+    place(px, py, pz, tx, ty, tz) {
+      camera.position.set(px, py, pz);
+      controls.target.set(tx, ty, tz);
+      controls.enableDamping = false;
+      controls.update();
+    },
+    frame() {
+      tick();
+      const info = renderer.info;
+      const mem = info.memory || {};
+      renderer.getDrawingBufferSize(benchSize);
+      const heap = performance.memory ? performance.memory.usedJSHeapSize : 0;
+      return {
+        calls: info.render.calls,
+        triangles: info.render.triangles,
+        geometries: mem.geometries || 0,
+        textures: mem.textures || 0,
+        heap,
+        pixelRatio: renderer.getPixelRatio(),
+        width: benchSize.x,
+        height: benchSize.y,
+      };
+    },
+  };
 }
 
 if (params.get('shot') === 'wear' || params.get('shot') === 'rust') {
