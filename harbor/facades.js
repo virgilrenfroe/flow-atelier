@@ -11,7 +11,7 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { mulberry32 } from '../noctuary/prop-wear-geom.mjs';
 import { hash01 } from './kit/scatter.js';
-import { takeBudget, resolveProfile } from './kit/budgets.js';
+import { budgetFor, takeBudget, resolveProfile } from './kit/budgets.js';
 import { buildInstances } from './kit/instances.js';
 import { bindKitProgram, createKitMaterial, kitFadeUniform } from './kit/materials.js';
 import { createLod } from './kit/lod.js';
@@ -19,8 +19,7 @@ import { createLod } from './kit/lod.js';
 const CELL = 0.76;
 const MULL_U = 0.05;
 const MULL_V = 0.055;
-export const FACADE_BUILDINGS = 128;
-export const FACADE_FLOORS = 24;
+const FACADE_TILE = 16;
 
 const TINTS = [
   [1.00, 0.74, 0.42],
@@ -126,7 +125,7 @@ void main() {
   float lit = step(0.5, vKit.y);
   float vig = smoothstep(0.0, 0.16, vUv.x) * smoothstep(0.0, 0.14, vUv.y);
   vig *= smoothstep(0.0, 0.16, 1.0 - vUv.x) * smoothstep(0.0, 0.12, 1.0 - vUv.y);
-  vec3 col = cloth.rgb * vColor * mix(0.045, 0.95, lit);
+  vec3 col = cloth.rgb * vColor * mix(0.04, vKit.y, lit);
   col *= mix(0.35, 1.0, vig);
   float alpha = cloth.a * mix(0.82, 1.0, lit) * mix(0.45, 1.0, vig);
   float dist = length(vWorld - cameraPosition);
@@ -136,12 +135,18 @@ void main() {
 }
 `;
 
-function px(canvas, paint) {
-  const ctx = canvas.getContext('2d');
-  const img = ctx.createImageData(canvas.width, canvas.height);
-  paint(img.data, canvas.width, canvas.height);
-  ctx.putImageData(img, 0, 0);
-  return canvas;
+function dataTexture(data, w, h, wrap, mip) {
+  const tex = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.wrapS = wrap;
+  tex.wrapT = wrap;
+  tex.flipY = false;
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = mip ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
+  tex.generateMipmaps = !!mip;
+  tex.anisotropy = mip ? 4 : 1;
+  tex.needsUpdate = true;
+  return tex;
 }
 
 function brickMaps() {
@@ -152,69 +157,54 @@ function brickMaps() {
   const bw = W / cols;
   const bh = H / rows;
   const height = new Float32Array(W * H);
-  const albedo = document.createElement('canvas');
-  albedo.width = W;
-  albedo.height = H;
-  px(albedo, (data) => {
-    for (let y = 0; y < H; y++) {
-      const row = Math.floor(y / bh);
-      const shift = (row % 2) * (bw * 0.5);
-      for (let x = 0; x < W; x++) {
-        const xs = (x + shift) % W;
-        const lx = xs % bw;
-        const ly = y % bh;
-        const mortar = lx < 3 || ly < 3;
-        const col = Math.floor(xs / bw);
-        const n = hash01(col + 0.2, row + 3.0);
-        const stain = 0.82 + 0.18 * hash01(Math.floor(x / 32), Math.floor(y / 40));
-        let lum = (mortar ? 0.105 : (0.20 + n * 0.09)) * stain;
-        if (!mortar && hash01(col * 1.7, row * 2.1) > 0.86) lum *= 0.72;
-        const kr = 1.22;
-        const kg = 0.74;
-        const kb = 0.58;
-        const w = 0.30 * kr + 0.55 * kg + 0.15 * kb;
-        const s = (lum / w) * 255;
-        const i = (y * W + x) * 4;
-        data[i] = Math.max(0, Math.min(255, s * kr));
-        data[i + 1] = Math.max(0, Math.min(255, s * kg));
-        data[i + 2] = Math.max(0, Math.min(255, s * kb));
-        data[i + 3] = mortar ? 0 : 255;
-        height[y * W + x] = mortar ? 0 : 1;
-      }
+  const albedo = new Uint8Array(W * H * 4);
+  for (let y = 0; y < H; y++) {
+    const row = Math.floor(y / bh);
+    const shift = (row % 2) * (bw * 0.5);
+    for (let x = 0; x < W; x++) {
+      const xs = (x + shift) % W;
+      const lx = xs % bw;
+      const ly = y % bh;
+      const mortar = lx < 3 || ly < 3;
+      const col = Math.floor(xs / bw);
+      const n = hash01(col + 0.2, row + 3.0);
+      const stain = 0.82 + 0.18 * hash01(Math.floor(x / 32), Math.floor(y / 40));
+      let lum = (mortar ? 0.09 : (0.20 + n * 0.09)) * stain;
+      if (!mortar && hash01(col * 1.7, row * 2.1) > 0.86) lum *= 0.7;
+      const kr = 1.22;
+      const kg = 0.74;
+      const kb = 0.58;
+      const wgt = 0.30 * kr + 0.55 * kg + 0.15 * kb;
+      const s = (lum / wgt) * 255;
+      const i = (y * W + x) * 4;
+      albedo[i] = Math.max(0, Math.min(255, s * kr));
+      albedo[i + 1] = Math.max(0, Math.min(255, s * kg));
+      albedo[i + 2] = Math.max(0, Math.min(255, s * kb));
+      albedo[i + 3] = mortar ? 0 : 255;
+      height[y * W + x] = mortar ? 0 : 1;
     }
-  });
-  const normal = document.createElement('canvas');
-  normal.width = W;
-  normal.height = H;
-  px(normal, (data) => {
-    const at = (x, y) => height[((y + H) % H) * W + ((x + W) % W)];
-    for (let y = 0; y < H; y++) {
-      for (let x = 0; x < W; x++) {
-        const hx = at(x + 1, y) - at(x - 1, y);
-        const hy = at(x, y + 1) - at(x, y - 1);
-        const nx = -hx * 2.4;
-        const ny = -hy * 2.4;
-        const nz = 1;
-        const len = Math.hypot(nx, ny, nz) || 1;
-        const i = (y * W + x) * 4;
-        data[i] = (nx / len * 0.5 + 0.5) * 255;
-        data[i + 1] = (ny / len * 0.5 + 0.5) * 255;
-        data[i + 2] = (nz / len * 0.5 + 0.5) * 255;
-        data[i + 3] = 255;
-      }
+  }
+  const normal = new Uint8Array(W * H * 4);
+  const at = (x, y) => height[((y + H) % H) * W + ((x + W) % W)];
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const hx = at(x + 1, y) - at(x - 1, y);
+      const hy = at(x, y + 1) - at(x, y - 1);
+      const nx = -hx * 2.8;
+      const ny = -hy * 2.8;
+      const nz = 1;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      const i = (y * W + x) * 4;
+      normal[i] = (nx / len * 0.5 + 0.5) * 255;
+      normal[i + 1] = (ny / len * 0.5 + 0.5) * 255;
+      normal[i + 2] = (nz / len * 0.5 + 0.5) * 255;
+      normal[i + 3] = 255;
     }
-  });
-  return { albedo: repeatTexture(albedo), normal: repeatTexture(normal) };
-}
-
-function repeatTexture(canvas) {
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.NoColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.anisotropy = 4;
-  tex.needsUpdate = true;
-  return tex;
+  }
+  return {
+    albedo: dataTexture(albedo, W, H, THREE.RepeatWrapping, true),
+    normal: dataTexture(normal, W, H, THREE.RepeatWrapping, true),
+  };
 }
 
 function curtainTexture() {
@@ -249,29 +239,11 @@ function curtainTexture() {
   ctx.fillStyle = 'rgba(110, 102, 92, 0.28)';
   for (let x = 8; x < tile; x += 8) ctx.fillRect(tileAt(3) + x, 0, 1, tile);
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.NoColorSpace;
-  tex.wrapS = THREE.ClampToEdgeWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.generateMipmaps = false;
-  tex.minFilter = THREE.LinearFilter;
-  tex.magFilter = THREE.LinearFilter;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-function floorStyleTexture() {
-  const data = new Uint8Array(FACADE_BUILDINGS * FACADE_FLOORS * 4);
-  const tex = new THREE.DataTexture(data, FACADE_BUILDINGS, FACADE_FLOORS, THREE.RGBAFormat);
-  tex.colorSpace = THREE.NoColorSpace;
-  tex.wrapS = THREE.ClampToEdgeWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.magFilter = THREE.NearestFilter;
-  tex.minFilter = THREE.NearestFilter;
-  tex.generateMipmaps = false;
-  tex.flipY = false;
-  tex.needsUpdate = true;
-  tex.userData.bytes = data;
+  const snap = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const bytes = new Uint8Array(snap.data);
+  const tex = dataTexture(bytes, canvas.width, canvas.height, THREE.ClampToEdgeWrapping, false);
+  canvas.width = 0;
+  canvas.height = 0;
   return tex;
 }
 
@@ -281,40 +253,27 @@ export function createFacadeTextures() {
     brick: brick.albedo,
     brickNorm: brick.normal,
     curtain: curtainTexture(),
-    floorStyle: floorStyleTexture(),
   };
 }
 
-function curtainFrom(roll, lit) {
-  if (!lit) return roll < 0.42 ? 3 : roll < 0.68 ? 2 : roll < 0.88 ? 1 : 0;
-  return roll < 0.38 ? 0 : roll < 0.66 ? 1 : roll < 0.84 ? 2 : 3;
+function facadeHash(x, y) {
+  const n = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+  return n - Math.floor(n);
 }
 
-export function styleFor(id, floor) {
-  const h = hash01(id * 1.7 + 0.3, floor * 2.3 + 4.1);
-  const lit = h > 0.76;
-  const t = hash01(id + 8.2, floor * 3.1 + 1.4);
-  const tint = t > 0.75 ? 3 : Math.min(2, Math.floor((t / 0.75) * 3));
-  const c = hash01(id * 2.2 + 5.5, floor + 9.0);
-  return { lit, tint, curtain: curtainFrom(c, lit) };
-}
-
-function fillFloorStyles(buildings, tex) {
-  const data = tex.userData.bytes;
-  data.fill(0);
-  const n = Math.min(buildings.length, FACADE_BUILDINGS);
-  for (let i = 0; i < n; i++) {
-    const maxFloor = Math.min(FACADE_FLOORS - 1, Math.floor(buildings[i].h / CELL));
-    for (let floor = 1; floor <= maxFloor; floor++) {
-      const s = styleFor(i, floor);
-      const o = (floor * FACADE_BUILDINGS + i) * 4;
-      data[o] = s.lit ? 255 : 0;
-      data[o + 1] = Math.round((s.tint / 3) * 255);
-      data[o + 2] = Math.round((s.curtain / 3) * 255);
-      data[o + 3] = 255;
-    }
+function windowStyle(id, floor, face, col) {
+  let lit = false;
+  for (let k = 0; k < 3; k++) {
+    const src = col - k;
+    const hs = facadeHash(id * 4.0 + face, floor * 19.0 + src);
+    const lenH = facadeHash(id * 4.0 + face + 2.3, floor * 19.0 + src + 5.0);
+    const runLen = 1 + Math.floor(lenH * 3.0);
+    if (hs >= 0.905 && k < runLen) lit = true;
   }
-  tex.needsUpdate = true;
+  const tint = Math.min(3, Math.floor(facadeHash(id * 4.0 + face + 4.1, floor * 19.0 + col + 11.0) * 4.0));
+  const curtain = Math.min(3, Math.floor(facadeHash(id * 4.0 + face + 6.7, floor * 19.0 + col + 23.0) * 4.0));
+  const bright = 0.62 + 0.38 * facadeHash(id * 4.0 + face + 8.9, floor * 19.0 + col + 37.0);
+  return { lit, tint, curtain, bright };
 }
 
 function yawOf(nx, nz) {
@@ -324,11 +283,19 @@ function yawOf(nx, nz) {
   return 0;
 }
 
-function collectWindows(buildings) {
-  const out = [];
+function collectWindows(buildings, cap) {
+  const order = [];
   for (let i = 0; i < buildings.length; i++) {
     const b = buildings[i];
-    const bdist = Math.hypot(b.x - VIEW_X, b.z - VIEW_Z);
+    order.push({ i, d: Math.hypot(b.x - VIEW_X, b.z - VIEW_Z) });
+  }
+  order.sort((a, b) => a.d - b.d);
+  const out = [];
+  const stop = Math.max(cap * 2, cap + 32);
+  for (let n = 0; n < order.length && out.length < stop; n++) {
+    const i = order[n].i;
+    const b = buildings[i];
+    const bdist = order[n].d;
     const yMax = b.h - 0.2;
     const faces = [
       { nx: 1, nz: 0, half: b.d * 0.5, wallX: b.x + b.w * 0.5, along: 'z' },
@@ -342,7 +309,6 @@ function collectWindows(buildings) {
       const paneY1 = Math.min((floor + 1) * CELL - MULL_V * CELL, yMax);
       const paneH = paneY1 - paneY0;
       if (paneH < 0.22 || paneY0 < 0.12) continue;
-      const style = styleFor(i, floor);
       for (let f = 0; f < faces.length; f++) {
         const face = faces[f];
         const faceMin = -face.half + 0.04;
@@ -357,7 +323,7 @@ function collectWindows(buildings) {
           const paneW = b0 - a;
           if (paneW < 0.18) continue;
           const along = (a + b0) * 0.5;
-          const curtain = curtainFrom(hash01(i * 1.4 + along * 2.2, floor * 1.8 + f + 6.0), style.lit);
+          const light = windowStyle(i, floor, f, col);
           const x = face.along === 'z' ? face.wallX : b.x + along;
           const z = face.along === 'z' ? b.z + along : face.wallZ;
           const y = (paneY0 + paneY1) * 0.5;
@@ -368,8 +334,7 @@ function collectWindows(buildings) {
             paneW, paneH, paneY0, paneY1,
             nx: face.nx, nz: face.nz,
             yaw: yawOf(face.nx, face.nz),
-            style,
-            curtain,
+            light,
             score: bdist * 100 + floor + f * 0.01,
             seed: hash01(x * 1.3 + i, z * 1.7 + floor),
           });
@@ -385,15 +350,16 @@ function windowItems(win, kind) {
   const jitter = (win.seed - 0.5) * 0.01;
   const glassOut = 0.018 + jitter;
   const cardOut = glassOut - 0.009;
-  const tint = TINTS[win.style.tint];
+  const light = win.light;
+  const tint = light.lit ? TINTS[light.tint] : [0.55, 0.58, 0.64];
   const base = {
     yaw: win.yaw,
     tiltX: 0,
     tiltZ: 0,
     tint,
     seed: win.seed,
-    atlas: (win.curtain != null ? win.curtain : win.style.curtain) / 4,
-    wear: win.style.lit ? 1 : 0,
+    atlas: light.curtain / 4,
+    wear: light.lit ? light.bright : 0,
     rough: (hash01(win.x + 4.0, win.y) - 0.5) * 0.2,
   };
   if (kind === 'glass') {
@@ -458,8 +424,17 @@ function roofMaterial(name, color, metalness, roughness) {
       `#include <roughnessmap_fragment>
        {
          float roofRust = clamp(vKit.y, 0.0, 1.0);
-         diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.72, 0.38, 0.16), roofRust * 0.82);
-         roughnessFactor = clamp(roughnessFactor + roofRust * 0.2, 0.04, 1.0);
+         diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.72, 0.38, 0.16), roofRust * 0.55);
+         roughnessFactor = clamp(roughnessFactor + roofRust * 0.16, 0.04, 1.0);
+       }
+      `
+    );
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <emissivemap_fragment>',
+      `#include <emissivemap_fragment>
+       {
+         float roofRim = pow(1.0 - max(dot(normalize(normal), normalize(vViewPosition)), 0.0), 1.65);
+         totalEmissiveRadiance += vec3(0.62, 0.72, 0.86) * roofRim * 1.35;
        }
       `
     );
@@ -519,8 +494,8 @@ function collectRoofs(buildings) {
     const jx = (0.58 + rustRng() * 0.34) * c[0];
     const jz = (0.58 + rustRng() * 0.34) * c[1];
     const snap = Math.floor(rustRng() * 4) * Math.PI / 2;
-    const rust = 0.18 + rustRng() * 0.72;
-    const s = 1 + (rustRng() - 0.5) * 0.08;
+    const rust = 0.06 + rustRng() * 0.4;
+    const s = 1.22 + (rustRng() - 0.5) * 0.1;
     return {
       x: b.x + jx * mx,
       y: b.h - 0.002,
@@ -532,7 +507,7 @@ function collectRoofs(buildings) {
       seed: rustRng(),
       wear: rust,
       rough: (rustRng() - 0.5) * 0.12,
-      tint: [0.84 + (1 - rust) * 0.16, 0.8 + (1 - rust) * 0.12, 0.74 + (1 - rust) * 0.1],
+      tint: [1.0, 1.02, 1.06],
     };
   }
   for (let i = 0; i < roofs.length; i++) {
@@ -555,11 +530,10 @@ function track(lod, built, order) {
 }
 
 export function installHarborFacades({
-  scene, camera, buildings, fogColor, fogDensity, curtain, floorStyle,
+  scene, camera, buildings, fogColor, fogDensity, curtain,
 }) {
-  fillFloorStyles(buildings, floorStyle);
   const profile = resolveProfile();
-  const kept = takeBudget(collectWindows(buildings), () => 'window', profile);
+  const kept = takeBudget(collectWindows(buildings, budgetFor(profile).window), () => 'window', profile);
   let missing = 0;
   let broken = 0;
   const glassItems = [];
@@ -612,23 +586,23 @@ export function installHarborFacades({
   const lod = createLod(camera);
   const glass = buildInstances({
     geometry: plane, material: glassMat, items: glassItems,
-    name: 'facade-glass', size: 'small', tile: 8,
+    name: 'facade-glass', size: 'small', tile: FACADE_TILE,
   });
   const cards = buildInstances({
     geometry: plane, material: cardMat, items: cardItems,
-    name: 'facade-rooms', size: 'small', tile: 8,
+    name: 'facade-rooms', size: 'small', tile: FACADE_TILE,
   });
   const sills = buildInstances({
     geometry: box,     material: createKitMaterial('sillStone', {
       color: 0x9aa4ab, roughness: 0.78, metalness: 0.05,
     }),
-    items: sillItems, name: 'facade-sills', size: 'small', tile: 8,
+    items: sillItems, name: 'facade-sills', size: 'small', tile: FACADE_TILE,
   });
   const lintels = buildInstances({
-    geometry: box,     material: createKitMaterial('lintelIron', {
+    geometry: box, material: createKitMaterial('lintelIron', {
       color: 0x3c444c, roughness: 0.46, metalness: 0.7,
     }),
-    items: lintelItems, name: 'facade-lintels', size: 'small', tile: 8,
+    items: lintelItems, name: 'facade-lintels', size: 'small', tile: FACADE_TILE,
   });
 
   const roofs = collectRoofs(buildings);
@@ -638,20 +612,25 @@ export function installHarborFacades({
     vents: takeBudget(roofs.vents, () => 'vent', profile),
   };
   const geos = roofGeometries();
-  const metal = roofMaterial('roofGalvanized', 0x6a7176, 0.8, 0.42);
-  const paint = roofMaterial('roofPaint', 0x3e4650, 0.64, 0.5);
+  const metal = roofMaterial('roofGalvanized', 0x8e989e, 0.72, 0.38);
+  const paint = roofMaterial('roofPaint', 0x66707c, 0.55, 0.46);
   const tanks = buildInstances({
     geometry: geos.tank, material: metal, items: capped.tanks,
-    name: 'facade-tanks', size: 'large', tile: 8,
+    name: 'facade-tanks', size: 'large', tile: FACADE_TILE,
   });
   const hvacs = buildInstances({
     geometry: geos.hvac, material: paint, items: capped.hvacs,
-    name: 'facade-hvac', size: 'large', tile: 8,
+    name: 'facade-hvac', size: 'large', tile: FACADE_TILE,
   });
   const vents = buildInstances({
     geometry: geos.vent, material: metal, items: capped.vents,
-    name: 'facade-vents', size: 'large', tile: 8,
+    name: 'facade-vents', size: 'large', tile: FACADE_TILE,
   });
+  plane.dispose();
+  box.dispose();
+  geos.tank.dispose();
+  geos.hvac.dispose();
+  geos.vent.dispose();
 
   const root = new THREE.Group();
   root.name = 'facade-lane';
