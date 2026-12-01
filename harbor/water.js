@@ -1,10 +1,17 @@
 import * as THREE from 'three';
 import { trackDisposable } from './dispose.js';
+import { resolveFboTier } from './perf.js';
 
 // Gerstner basin. Shader body is the Harbor water lesson.
 // uRefract is a same-camera view of the basin with the sheet hidden, bent by
-// the wave normal so overhead orbit sees the floor through the surface.
-export function createHarborWater({ scene, freezeMotion }) {
+// the wave normal. uRefractDepth is that grab's depth, so the light path under
+// the sheet fades with Beer-Lambert (k = 0.40 / m, 1 unit ≈ 3.3 m): hulls and
+// fish at the surface stay readable, the floor two units down goes to murk.
+// Grab runs at REFRACT_SCALE of the drawing buffer per perf tier.
+const REFRACT_SCALE = { exhibit: 0.5, mid: 0.5, lean: 0.35 };
+const METERS_PER_UNIT = 3.3;
+const EXTINCTION_PER_M = 0.40;
+export function createHarborWater({ scene, freezeMotion, tier }) {
 // ——— Water — Gerstner + Beer-Lambert + Schlick + lantern specular (from water lesson) ———
 // Placement locks unchanged: WATER_NEAR_Z outboard of seawall, Y below deck, dry quay.
 const WATER_W = 24.0;
@@ -19,8 +26,14 @@ const waterMat = new THREE.ShaderMaterial({
   uniforms: {
     // Same-camera basin grab. updateRefraction() fills this before the beauty pass.
     uRefract: { value: null },
+    uRefractDepth: { value: null },
     uRefractOn: { value: 0 },
     uResolution: { value: new THREE.Vector2(1, 1) },
+    uCamNear: { value: 0.1 },
+    uCamFar: { value: 120 },
+    // Extinction per scene unit, slightly greener than it is red/blue.
+    uExtinct: { value: new THREE.Vector3(1.12, 0.94, 1.0).multiplyScalar(EXTINCTION_PER_M * METERS_PER_UNIT) },
+    uInscatter: { value: new THREE.Vector3(0.040, 0.050, 0.036) },
     uTime: { value: 0 },
     uDepth: { value: 1 },
     uFresnel: { value: 1 },
@@ -118,8 +131,11 @@ const waterMat = new THREE.ShaderMaterial({
     varying float vCrest;
     varying float vDepthHint;
     uniform sampler2D uRefract;
+    uniform sampler2D uRefractDepth;
     uniform float uRefractOn;
     uniform vec2 uResolution;
+    uniform float uCamNear, uCamFar;
+    uniform vec3 uExtinct, uInscatter;
 
     float hash(vec2 p){
       return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
@@ -166,6 +182,31 @@ const waterMat = new THREE.ShaderMaterial({
       if (lz > zBow) bk *= 1.0 - clamp((lz - zBow) / max(zStem - zBow, 0.001), 0.0, 1.0);
       return abs(lx) <= ext.y * bk + margin;
     }
+    // Rough distance outside the same planform (0 at the discard edge).
+    // Drives the contact foam band; large when the slot is off.
+    float harborHullGap(vec2 xz, vec4 pose, vec4 ext){
+      if (pose.w < 0.5) return 99.0;
+      float dx = xz.x - pose.x;
+      float dz = xz.y - pose.y;
+      float c = cos(pose.z);
+      float s = sin(pose.z);
+      float lx = dx * c - dz * s;
+      float lz = dx * s + dz * c;
+      float halfL = ext.x;
+      float margin = ext.w;
+      float zStern = -halfL - margin;
+      float zStem = halfL + halfL * 0.056 + margin;
+      float t = clamp((lz + halfL) / max(halfL * 2.0, 0.001), 0.0, 1.0);
+      float bk = harborBeamK(t, ext.z);
+      if (lz > halfL) bk *= 1.0 - clamp((lz - halfL) / max(zStem - halfL, 0.001), 0.0, 1.0);
+      float side = abs(lx) - (ext.y * bk + margin);
+      float ends = max(zStern - lz, lz - zStem);
+      return max(max(side, ends), 0.0);
+    }
+    float linDepth(float d){
+      float z = d * 2.0 - 1.0;
+      return (2.0 * uCamNear * uCamFar) / (uCamFar + uCamNear - z * (uCamFar - uCamNear));
+    }
 
     void main(){
       // Nothing landward of the seawall's water face — no sheet, no splash.
@@ -178,10 +219,12 @@ const waterMat = new THREE.ShaderMaterial({
       vec3 N = normalize(vWorldN);
       float ampK = clamp(uAmp / 0.045, 0.0, 1.0);
       N = normalize(mix(vec3(0.0, 1.0, 0.0), N, ampK));
-      vec2 np = vWorldPos.xz * 2.8 + vec2(uTime * 0.08, uTime * 0.05);
+      // Fine capillary ripple only. The old 2.8-scale bump at 0.12–0.28 read
+      // as soft cloud blotches through the Fresnel mix.
+      vec2 np = vWorldPos.xz * 5.6 + vec2(uTime * 0.11, uTime * 0.07);
       float n1 = fbm(np);
       float n2 = fbm(np * 2.3 + 7.1);
-      float bump = mix(0.12, 0.28, ampK);
+      float bump = mix(0.05, 0.11, ampK);
       float dx = (n1 - fbm(np + vec2(0.04, 0.0))) * bump * 1.8;
       float dz = (n2 - fbm(np + vec2(0.0, 0.04))) * bump * 1.8;
       N = normalize(N + vec3(dx, 0.0, dz));
@@ -221,6 +264,67 @@ const waterMat = new THREE.ShaderMaterial({
       vec3 col = mix(body, reflCol, fresW);
       if (uFresnel < 0.5) col = body;
 
+      // Surface colour is capped before glints so the cap never eats them.
+      col = min(col, vec3(0.24));
+
+      // ——— Through the sheet: refraction + Beer-Lambert ———
+      if (uRefractOn > 0.5) {
+        vec2 suv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
+        float waterLin = linDepth(gl_FragCoord.z);
+        vec2 bend = vec2(N.x, N.z) * 0.011;
+        vec2 ruv = clamp(suv + bend, 0.001, 0.999);
+        float sceneLin = linDepth(texture2D(uRefractDepth, ruv).r);
+        // A bent sample that lands on something in front of the sheet
+        // (quay, a gunwale) would smear it into the water: fall back unbent.
+        if (sceneLin < waterLin + 0.01) {
+          ruv = clamp(suv, 0.001, 0.999);
+          bend = vec2(0.0);
+          sceneLin = linDepth(texture2D(uRefractDepth, ruv).r);
+        }
+        vec3 refr = texture2D(uRefract, ruv).rgb;
+        refr.r = texture2D(uRefract, clamp(ruv + bend * 0.4, 0.001, 0.999)).r;
+        refr.b = texture2D(uRefract, clamp(ruv - bend * 0.35, 0.001, 0.999)).b;
+        // Water path along the view ray, in scene units.
+        float rayK = length(uCamPos - vWorldPos) / max(waterLin, 0.001);
+        float path = max(sceneLin - waterLin, 0.0) * rayK;
+        vec3 T = exp(-uExtinct * path);
+        float nearLampU = exp(-distance(vWorldPos, uLampA) * 0.35)
+                        + 0.7 * exp(-distance(vWorldPos, uLampB) * 0.38);
+        vec3 inscat = uInscatter + vec3(0.06, 0.05, 0.025) * nearLampU * 0.05;
+        vec3 under = refr * T + inscat * (1.0 - T);
+        float through = (1.0 - fresW) * step(0.5, uFresnel)
+                      + (1.0 - step(0.5, uFresnel));
+        col = mix(col, min(under, vec3(0.6)), through);
+      }
+
+      // ——— Foam ———
+      // Seawall wash: broken, drifting patches instead of the sin(x*22) comb.
+      float wallDist = vWorldPos.z - uWallZ;
+      float wallEdge = (1.0 - smoothstep(0.08, 1.05, wallDist)) * smoothstep(-0.08, 0.12, wallDist);
+      vec2 fp = vec2(vWorldPos.x * 2.6 + uTime * 0.05, vWorldPos.z * 4.2 - uTime * 0.22);
+      float foamNoise = fbm(fp);
+      float foamFine = fbm(fp * 3.1 + vec2(4.7, 1.3) + uTime * 0.12);
+      float lace = smoothstep(0.42, 0.72, foamNoise * 0.7 + foamFine * 0.45 + wallEdge * 0.25);
+      float lineFoam = wallEdge * lace * (0.55 + 0.45 * foamFine);
+      // Crests: thin, noise-broken whitecap flecks only (no soft periodic blobs).
+      float crestFoam = smoothstep(0.78, 0.98, vCrest) * smoothstep(0.55, 0.8, foamFine);
+      crestFoam *= smoothstep(0.08, 0.6, depthM);
+      // Contact band ~0.12 units outside each hull (same planform as the discard).
+      float gap = min(harborHullGap(vWorldPos.xz, uHull0, uHullExt0),
+                  min(harborHullGap(vWorldPos.xz, uHull1, uHullExt1),
+                      harborHullGap(vWorldPos.xz, uHull2, uHullExt2)));
+      float hullBand = 1.0 - smoothstep(0.0, 0.12, gap);
+      hullBand *= hullBand;
+      hullBand *= smoothstep(0.50, 0.78, foamFine * 0.8 + foamNoise * 0.35 + hullBand * 0.2);
+      float foam = clamp(lineFoam * 1.1 + crestFoam * 0.35 + hullBand * 0.45, 0.0, 1.0) * uFoam;
+      vec3 foamCol = vec3(0.40, 0.44, 0.42);
+      col = mix(col, foamCol, foam * 0.85);
+      col = min(col, vec3(0.55));
+
+      float fogF = 1.0 - exp(-0.018 * length(uCamPos - vWorldPos));
+      col = mix(col, vec3(0.02, 0.023, 0.035), fogF * 0.55);
+
+      // ——— Glints, after every cap ———
       vec3 Hkey = normalize(normalize(uKeyDir) + V);
       float specKey = pow(max(dot(N, Hkey), 0.0), 160.0);
       vec3 LA = normalize(uLampA - vWorldPos);
@@ -234,42 +338,11 @@ const waterMat = new THREE.ShaderMaterial({
       vec3 spec = vec3(0.55, 0.62, 0.75) * specKey * 0.28
                 + vec3(1.0, 0.84, 0.45) * (specA * 0.55 + streakMaskA * 0.12 * fres) * attenA
                 + vec3(0.95, 0.74, 0.38) * (specB * 0.4 + streakMaskB * 0.1 * fres) * attenB;
-      col += spec * mix(0.2, 1.0, uReflect);
+      col += spec * mix(0.2, 1.0, uReflect) * (1.0 - foam * 0.7) * (1.0 - fogF * 0.55);
 
-      // Removed leftover caustics-lite scroll bands (old night-streak grid):
-      // sin(x*5) brown stripes read as ghost lines under the Gerstner basin.
-      // Keep lantern X-streaks + foam + Fresnel above.
-
-      col = min(col, vec3(0.24));
-
-      float wallDist = vWorldPos.z - uWallZ;
-      float wallEdge = (1.0 - smoothstep(0.08, 1.15, wallDist)) * smoothstep(-0.08, 0.12, wallDist);
-      float foamNoise = fbm(vec2(vWorldPos.x * 5.0, vWorldPos.z * 3.5 + uTime * 0.5));
-      float chop = 0.55 + 0.45 * sin(vWorldPos.x * 22.0 + uTime * 1.4 + foamNoise * 3.0);
-      float lineFoam = wallEdge * chop * (0.75 + 0.25 * foamNoise);
-      float crestFoam = smoothstep(0.5, 0.9, vCrest) * (0.35 + 0.4 * foamNoise);
-      crestFoam *= smoothstep(0.08, 0.6, depthM);
-      float foam = clamp(lineFoam * 1.2 + crestFoam * 0.5, 0.0, 1.0) * uFoam;
-      vec3 foamCol = vec3(0.48, 0.54, 0.60);
-      col = mix(col, foamCol, foam * 0.9);
-      col = min(col, vec3(0.55));
-
-      float fogF = 1.0 - exp(-0.018 * length(uCamPos - vWorldPos));
-      col = mix(col, vec3(0.02, 0.023, 0.035), fogF * 0.55);
-
-      // Refract the basin already drawn behind the sheet. Overhead (low Fresnel)
-      // stays clear; grazing angles keep the reflective night water.
-      // Hull discards above are unchanged — #44's extra slots land there.
-      vec2 bend = vec2(N.x, N.z) * 0.011;
-      vec2 suv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
-      vec3 refr = texture2D(uRefract, clamp(suv + bend, 0.001, 0.999)).rgb;
-      refr.r = texture2D(uRefract, clamp(suv + bend * 1.4, 0.001, 0.999)).r;
-      refr.b = texture2D(uRefract, clamp(suv + bend * 0.65, 0.001, 0.999)).b;
-      float veil = mix(0.05, 0.18, depthM);
-      refr = mix(refr, refr * vec3(0.74, 0.86, 0.98) + vec3(0.01, 0.018, 0.028), veil);
-      float through = (1.0 - fresW) * 0.92 * step(0.5, uRefractOn);
-      col = mix(col, refr, through);
-      col = mix(col, foamCol, foam * through * 0.55);
+      // Dither (±0.5 LSB in display space) so the dark murk gradient does not band.
+      float dith = fract(sin(dot(gl_FragCoord.xy + fract(uTime) * 17.0, vec2(12.9898, 78.233))) * 43758.5453);
+      col += (dith - 0.5) * (1.0 / 255.0) * max(col * 2.2, vec3(0.012));
 
       gl_FragColor = vec4(col, 1.0);
     }
@@ -286,32 +359,71 @@ scene.add(water);
 
 // Linear grab of the basin. Rendering into a target skips tone-mapping, matching
 // the water shader, which is tone-mapped later by the composer OutputPass.
+// Depth rides along so the shader knows how much water each pixel looks through.
+const perfTier = tier || resolveFboTier(new URLSearchParams(location.search));
+const refractScale = REFRACT_SCALE[perfTier.id] ?? 0.5;
+const refractDepth = new THREE.DepthTexture(1, 1);
+refractDepth.type = THREE.UnsignedIntType;
+refractDepth.minFilter = THREE.NearestFilter;
+refractDepth.magFilter = THREE.NearestFilter;
 const refractRT = new THREE.WebGLRenderTarget(1, 1, {
   minFilter: THREE.LinearFilter,
   magFilter: THREE.LinearFilter,
   format: THREE.RGBAFormat,
   depthBuffer: true,
   stencilBuffer: false,
+  depthTexture: refractDepth,
 });
 refractRT.texture.colorSpace = THREE.LinearSRGBColorSpace;
 waterMat.uniforms.uRefract.value = refractRT.texture;
+waterMat.uniforms.uRefractDepth.value = refractDepth;
 const refractSize = new THREE.Vector2();
 
+// Landward of the seawall nothing can show through the sheet, so the grab
+// skips it. Each mesh's world box is cached and only re-measured when the
+// mesh moves (a crate knocked off the quay re-enters the grab).
+const LANDWARD_Z = WATER_WALL_Z - 0.04;
+const landCache = new WeakMap();
+const _box = new THREE.Box3();
+function isLandward(obj) {
+  if (obj.isSkinnedMesh || !obj.geometry) return false;
+  const e = obj.matrixWorld.elements;
+  const c = landCache.get(obj);
+  if (c && c.x === e[12] && c.y === e[13] && c.z === e[14]) return c.land;
+  let land = false;
+  if (obj.isInstancedMesh) {
+    if (!obj.boundingBox) obj.computeBoundingBox();
+    if (obj.boundingBox) _box.copy(obj.boundingBox).applyMatrix4(obj.matrixWorld);
+  } else {
+    if (!obj.geometry.boundingBox) obj.geometry.computeBoundingBox();
+    _box.copy(obj.geometry.boundingBox).applyMatrix4(obj.matrixWorld);
+  }
+  land = Number.isFinite(_box.max.z) && _box.max.z < LANDWARD_Z;
+  landCache.set(obj, { x: e[12], y: e[13], z: e[14], land });
+  return land;
+}
+
 // Camera is the one the beauty pass will use.
+const hidden = [];
 function updateRefractionWithCamera(renderer, camera) {
   renderer.getDrawingBufferSize(refractSize);
-  const w = Math.max(1, refractSize.x);
-  const h = Math.max(1, refractSize.y);
+  const fw = Math.max(1, refractSize.x);
+  const fh = Math.max(1, refractSize.y);
+  const w = Math.max(1, Math.round(fw * refractScale));
+  const h = Math.max(1, Math.round(fh * refractScale));
   if (refractRT.width !== w || refractRT.height !== h) refractRT.setSize(w, h);
-  waterMat.uniforms.uResolution.value.set(w, h);
-  const hidden = [];
+  // gl_FragCoord is in full-buffer pixels; the grab is sampled by UV.
+  waterMat.uniforms.uResolution.value.set(fw, fh);
+  waterMat.uniforms.uCamNear.value = camera.near;
+  waterMat.uniforms.uCamFar.value = camera.far;
+  hidden.length = 0;
   water.visible = false;
-  scene.traverse((obj) => {
-    if (obj.isPoints && obj.visible) {
-      hidden.push(obj);
-      obj.visible = false;
-    }
+  scene.updateMatrixWorld();
+  scene.traverseVisible((obj) => {
+    if (obj === water) return;
+    if (obj.isPoints || (obj.isMesh && isLandward(obj))) hidden.push(obj);
   });
+  for (let i = 0; i < hidden.length; i++) hidden[i].visible = false;
   const prevTarget = renderer.getRenderTarget();
   renderer.setRenderTarget(refractRT);
   renderer.render(scene, camera);
@@ -326,6 +438,7 @@ function updateRefractionWithCamera(renderer, camera) {
     water.geometry.dispose();
     waterMat.dispose();
     refractRT.dispose();
+    refractDepth.dispose();
     return 1;
   }
   trackDisposable('page', disposeWater);
@@ -334,6 +447,7 @@ function updateRefractionWithCamera(renderer, camera) {
     water, waterMat,
     WATER_W, WATER_D, WATER_NEAR_Z, WATER_Y, WATER_WALL_Z, WATER_AMP,
     updateRefraction: updateRefractionWithCamera,
+    refractScale,
     disposeWater,
   };
 }
