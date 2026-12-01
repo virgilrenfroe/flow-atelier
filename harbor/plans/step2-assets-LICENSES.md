@@ -2,7 +2,7 @@
 
 `harbor/assets/quay-edge-atlas.png` is one 1024×1024 albedo. Five equal columns, left to right: plank timber, pile timber (with the waterline band), rubber, rope, granite. Phone downsamples that image to 512×512 at load. No second map.
 
-All four photographs are CC0. The waterline slime and barnacle specks on the pile column are painted on top of the timber crop. The granite column is that same crop regraded cooler: the courses are blue-gray, and the warmer pixels stay as rust streaks.
+All four photographs are CC0. The waterline slime and barnacle specks on the pile column are painted on top of the timber crop.
 
 | Column | Source | Page | File | License |
 | --- | --- | --- | --- | --- |

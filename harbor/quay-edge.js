@@ -157,39 +157,30 @@ function bindStone(mat) {
   bindKitProgram(mat);
 }
 
-// One granite photo per this many scene units, same scale on both face axes.
-const STONE_TILE = 0.65;
+// One photo per this many scene units, then the atlas shader fracts inside the column.
+const STONE_TILE = 1.7;
 
-const stoneWorld = new THREE.Vector3();
-const stoneNormal = new THREE.Vector3();
-
-function tileStoneUv(mesh, tile) {
-  const scale = tile || STONE_TILE;
-  mesh.updateWorldMatrix(true, false);
-  const geo = mesh.geometry;
+function tileStoneUv(geo) {
   const pos = geo.getAttribute('position');
   const nrm = geo.getAttribute('normal');
   const uv = geo.getAttribute('uv');
-  const normalMatrix = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld);
   for (let i = 0; i < pos.count; i++) {
-    stoneWorld.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
-    stoneNormal.fromBufferAttribute(nrm, i).applyMatrix3(normalMatrix);
-    const nx = Math.abs(stoneNormal.x);
-    const ny = Math.abs(stoneNormal.y);
-    const nz = Math.abs(stoneNormal.z);
+    const nx = Math.abs(nrm.getX(i));
+    const ny = Math.abs(nrm.getY(i));
+    const nz = Math.abs(nrm.getZ(i));
     let u;
     let v;
     if (nx >= ny && nx >= nz) {
-      u = stoneWorld.z;
-      v = stoneWorld.y;
+      u = pos.getZ(i);
+      v = pos.getY(i);
     } else if (ny >= nx && ny >= nz) {
-      u = stoneWorld.x;
-      v = stoneWorld.z;
+      u = pos.getX(i);
+      v = pos.getZ(i);
     } else {
-      u = stoneWorld.x;
-      v = stoneWorld.y;
+      u = pos.getX(i);
+      v = pos.getY(i);
     }
-    uv.setXY(i, u / scale, v / scale);
+    uv.setXY(i, u / STONE_TILE, v / STONE_TILE);
   }
   uv.needsUpdate = true;
 }
@@ -445,47 +436,7 @@ vMapUv.x = (kitTile + clamp(fract(vMapUv.x), 0.02, 0.98)) * kitCell;
   const wood = atlasMaterial(0.84, 0.02, 0.22);
   const rubber = atlasMaterial(0.55, 0.08, 0.16);
   const ropeMat = atlasMaterial(0.78, 0.02, 0.2);
-  const stone = atlasMaterial(0.82, 0.04, 0.22);
-  const stoneSeamFn = /* glsl */`
-float stoneSeam(float p) {
-  float f = fract(p);
-  float d = min(f, 1.0 - f);
-  return 1.0 - smoothstep(0.0, 0.045, d);
-}
-`;
-  const stoneJoint = /* glsl */`
-    float stoneMortar = max(
-      stoneSeam(vKitWorld.x * ${(1 / STONE_TILE).toFixed(5)}),
-      max(
-        stoneSeam(vKitWorld.y * ${(1 / STONE_TILE).toFixed(5)}),
-        stoneSeam(vKitWorld.z * ${(1 / STONE_TILE).toFixed(5)})
-      )
-    );
-    diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.40, 0.44, 0.50), stoneMortar);
-  `;
-  {
-    const prev = stone.onBeforeCompile;
-    const prevKey = stone.customProgramCacheKey;
-    stone.onBeforeCompile = (shader) => {
-      if (prev) prev(shader);
-      if (!shader.fragmentShader.includes('float stoneSeam')) {
-        shader.fragmentShader = stoneSeamFn + shader.fragmentShader;
-      }
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <color_fragment>',
-        '#include <color_fragment>\n' + stoneJoint
-      );
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <emissivemap_fragment>',
-        '#include <emissivemap_fragment>\n  totalEmissiveRadiance *= mix(vec3(1.0), vec3(0.22), stoneMortar);\n'
-      );
-    };
-    stone.customProgramCacheKey = function quayStoneJointKey() {
-      const base = prevKey ? prevKey.call(this) : '';
-      return base + '|stone-joint';
-    };
-    stone.needsUpdate = true;
-  }
+  const stone = atlasMaterial(0.82, 0.04, 0.34);
 
   const pileGeo = new THREE.CylinderGeometry(0.075, 0.095, 1.85, 12);
   const pileTop = faceTop - 0.05;
@@ -847,18 +798,24 @@ float stoneSeam(float p) {
 
   stone.name = 'quay-stone';
   function stoneStrip(width, height, depth, y, z, name) {
-    const geo = new THREE.BoxGeometry(width, height, depth);
-    geo.translate(0, y, z);
+    const n = Math.max(1, Math.round(width / 2.2));
+    const piece = width / n;
+    const parts = [];
+    for (let i = 0; i < n; i++) {
+      const geo = new THREE.BoxGeometry(piece * 0.985, height, depth);
+      geo.translate(-width * 0.5 + piece * (i + 0.5), y, z);
+      parts.push(geo);
+    }
+    const geo = mergeGeometries(parts, false);
+    for (let i = 0; i < parts.length; i++) parts[i].dispose();
+    tileStoneUv(geo);
     const mesh = new THREE.Mesh(geo, stone);
     mesh.name = name;
-    root.add(mesh);
-    tileStoneUv(mesh);
     stampAKit(mesh.geometry, 0.3, TILE.stone);
+    root.add(mesh);
   }
-  // The tall face sits behind the graffiti. A coarser repeat keeps that
-  // fill rate down. The cap, lip, and lower course stay on STONE_TILE.
-  tileStoneUv(seawallFace, 2.4);
-  tileStoneUv(seawallCap);
+  tileStoneUv(seawallFace.geometry);
+  tileStoneUv(seawallCap.geometry);
   stampAKit(seawallFace.geometry, 0.4, TILE.stone);
   stampAKit(seawallCap.geometry, 0.25, TILE.stone);
   seawallFace.material = stone;

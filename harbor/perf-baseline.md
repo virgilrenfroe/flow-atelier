@@ -46,20 +46,20 @@ Desktop calls rose by about 40 because props are split into tiles, and this path
 
 ## After quay edge (step 2)
 
-Same script, same path, kit on, after the granite regrade. GPU is still llvmpipe. One 1024 atlas (512 on phone). Texture count is +1.
+Same script, same path, kit on, after rolling the stone back to the pass-4 mapping and keeping the tiny cutoff on cleats, hangers, fenders, and planks. GPU is still llvmpipe. One 1024 atlas (512 on phone). Texture count is +1. Two runs agreed.
 
 | | Desktop 1280×800 DPR 1 | Phone 390×844 DPR 1.5 |
 | --- | ---: | ---: |
 | Drawing buffer | 1280×800 | 585×1266 |
-| Average FPS | 3.1 | 4.2 |
-| Frames / elapsed | 16 / 5103 ms | 21 / 5057 ms |
-| Draw calls (mean) | 488 | 312 |
-| Draw calls (min–max) | 430–548 | 247–368 |
-| Triangles (mean) | 190,118 | 163,072 |
-| Triangles (min–max) | 183,252–196,848 | 153,196–173,172 |
-| Geometries | 240 | 186 |
+| Average FPS | 2.4 | 3.4 |
+| Frames / elapsed | 12 / 5097 ms | 17 / 5038 ms |
+| Draw calls (mean) | 498 | 317 |
+| Draw calls (min–max) | 442–548 | 275–366 |
+| Triangles (mean) | 191,638 | 164,630 |
+| Triangles (min–max) | 184,776–199,024 | 156,328–173,644 |
+| Geometries | 233 | 184 |
 | Textures | 71 | 70 |
-| JS heap | 41.5 MB | 43.5 MB |
+| JS heap | 46.5 MB | 43.8 MB |
 | pixelRatio | 1 | 1.5 |
 
-Desktop is inside the step-2 caps (≤490 calls, ≤200k tris, ≤71 textures, fps ≥2.9, pixelRatio 1). Phone triangles, textures, and pixelRatio are inside (≤170k / 70 / 1.5). Phone fps is 4.2 against a floor of 5.0, and the phone call mean is 312 against a cap of 310. Caps were not edited. Phone keeps all 6 mooring stations.
+Triangles, textures, and pixel ratio are inside the step-2 caps on both viewports (desktop ≤200k / 71 / 1, phone ≤170k / 70 / 1.5). Desktop calls are 498 against 490, and desktop fps is 2.4 against 2.9. Phone calls are 317 against 310, and phone fps is 3.4 against 5.0. Caps were not edited. Phone keeps all 6 mooring stations.
