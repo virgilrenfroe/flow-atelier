@@ -704,6 +704,7 @@ function applyDedicatedPropWear() {
     window.__harborCrates.extends = 'street-atlas row2 col1';
   }
   if (live.syncBasinBatchWear) live.syncBasinBatchWear();
+  if (live.syncBoatWear) live.syncBoatWear();
   if (stillMode && (iron || crate)) live.tick();
 }
 live.onStreetPropWear = applyDedicatedPropWear;
@@ -1138,7 +1139,7 @@ function buoyancyApplyForces(t) {
     body.angularVelocity.x *= Math.max(0, 1 - BUOY_DRAG_ANGULAR * damp * 0.016);
     body.angularVelocity.y *= Math.max(0, 1 - BUOY_DRAG_ANGULAR * damp * 0.016);
     body.angularVelocity.z *= Math.max(0, 1 - BUOY_DRAG_ANGULAR * damp * 0.016);
-    // Moored craft: same lift as a crate, plus a painter so the hull stays in the basin.
+    // Moored craft: same lift as a crate, plus a mooring pull so the hull stays in the basin.
     if (entry.craft && entry.moor) {
       const mx = entry.moor.x - p.x;
       const mz = entry.moor.z - p.z;
@@ -1157,8 +1158,10 @@ function buoyancyApplyForces(t) {
       if (dyaw > Math.PI) dyaw -= Math.PI * 2;
       else if (dyaw < -Math.PI) dyaw += Math.PI * 2;
       body.torque.y += dyaw * entry.mass * 0.28;
-      body.angularVelocity.x *= 0.9;
-      body.angularVelocity.z *= 0.9;
+      // Per-substep roll/pitch bleed. 0.97 lets a hull rock and settle
+      // instead of sitting stiff on the wave couple.
+      body.angularVelocity.x *= 0.97;
+      body.angularVelocity.z *= 0.97;
     }
   }
   basinBuoy.submerged = wet;
