@@ -211,45 +211,66 @@ function kitIsOn() {
   return q !== '0' && q !== 'off';
 }
 
-const TUBE_SIDES = 12;
-const TUBE_SEGS = 30;
-const TUBE_RINGS = TUBE_SEGS + 1;
-const HITCH_N = 18;
 const ROPE_R = 0.012;
-const LAY = (Math.PI * 2) / 0.16;
 const ROPE_V = 0.16;
 const COSH_K = 1.55;
-const LOBE = 0.24;
+const LOBE = 0.14;
+const LOD_NEAR = 64;
+const NEAR_PARTS = [
+  { name: 'lock', rings: 9, sides: 8 },
+  { name: 'cross', rings: 6, sides: 8 },
+  { name: 'horn', rings: 8, sides: 8 },
+  { name: 'diag', rings: 6, sides: 8 },
+  { name: 'round', rings: 9, sides: 8 },
+  { name: 'span', rings: 13, sides: 10 },
+];
+const FAR_PARTS = [
+  { name: 'lock', rings: 7, sides: 6 },
+  { name: 'cross', rings: 5, sides: 6 },
+  { name: 'horn', rings: 6, sides: 6 },
+  { name: 'diag', rings: 5, sides: 6 },
+  { name: 'round', rings: 7, sides: 6 },
+  { name: 'span', rings: 11, sides: 8 },
+];
 const tubeT = new THREE.Vector3();
 const tubeS = new THREE.Vector3();
 const tubeB = new THREE.Vector3();
 const tubeUp = new THREE.Vector3(0, 1, 0);
 const tubeAlt = new THREE.Vector3(1, 0, 0);
 const tubePrev = new THREE.Vector3();
-const ropePool = [];
-for (let i = 0; i < TUBE_RINGS; i++) ropePool.push({ x: 0, y: 0, z: 0 });
-const ropeArc = new Float32Array(TUBE_RINGS);
 
-function makeTube(material) {
+function makeRope(material, parts) {
+  let count = 0;
+  const layout = [];
+  for (let p = 0; p < parts.length; p++) {
+    layout.push({
+      name: parts[p].name,
+      start: count,
+      rings: parts[p].rings,
+      sides: parts[p].sides,
+    });
+    count += parts[p].rings * parts[p].sides;
+  }
   const geo = new THREE.BufferGeometry();
-  const pos = new Float32Array(TUBE_RINGS * TUBE_SIDES * 3);
-  const nrm = new Float32Array(TUBE_RINGS * TUBE_SIDES * 3);
-  const uv = new Float32Array(TUBE_RINGS * TUBE_SIDES * 2);
   const idx = [];
-  for (let i = 0; i < TUBE_SEGS; i++) {
-    for (let s = 0; s < TUBE_SIDES; s++) {
-      const a = i * TUBE_SIDES + s;
-      const b = i * TUBE_SIDES + (s + 1) % TUBE_SIDES;
-      const c = (i + 1) * TUBE_SIDES + s;
-      const d = (i + 1) * TUBE_SIDES + (s + 1) % TUBE_SIDES;
-      idx.push(a, c, b, b, c, d);
+  for (let p = 0; p < layout.length; p++) {
+    const part = layout[p];
+    const sides = part.sides;
+    for (let i = 0; i < part.rings - 1; i++) {
+      for (let s = 0; s < sides; s++) {
+        const a = part.start + i * sides + s;
+        const b = part.start + i * sides + (s + 1) % sides;
+        const c = part.start + (i + 1) * sides + s;
+        const d = part.start + (i + 1) * sides + (s + 1) % sides;
+        idx.push(a, c, b, b, c, d);
+      }
     }
   }
-  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   geo.getAttribute('position').setUsage(THREE.DynamicDrawUsage);
-  geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   geo.getAttribute('normal').setUsage(THREE.DynamicDrawUsage);
-  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
   geo.getAttribute('uv').setUsage(THREE.DynamicDrawUsage);
   geo.setIndex(idx);
   stampAKit(geo, 0.08, TILE.rope);
@@ -257,10 +278,11 @@ function makeTube(material) {
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
   mesh.name = 'quay-line';
+  mesh.userData.layout = layout;
   return mesh;
 }
 
-function writeTube(mesh, waterY) {
+function writePart(mesh, part, points, arc0, seed, tail) {
   const pos = mesh.geometry.getAttribute('position');
   const nrm = mesh.geometry.getAttribute('normal');
   const uv = mesh.geometry.getAttribute('uv');
@@ -268,18 +290,22 @@ function writeTube(mesh, waterY) {
   const pa = pos.array;
   const na = nrm.array;
   const ua = uv.array;
-  const n = TUBE_RINGS;
-  ropeArc[0] = 0;
+  const n = points.length;
+  const sides = part.sides;
+  const arc = new Float32Array(n);
+  arc[0] = arc0;
   for (let i = 1; i < n; i++) {
-    const p = ropePool[i];
-    const q = ropePool[i - 1];
-    ropeArc[i] = ropeArc[i - 1] + Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z);
+    const p = points[i];
+    const q = points[i - 1];
+    arc[i] = arc[i - 1] + Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z);
   }
+  const lay = (Math.PI * 2) / (0.145 + seed * 0.045);
+  const girth = 0.9 + seed * 0.18;
   let framed = false;
   for (let i = 0; i < n; i++) {
-    const p = ropePool[i];
-    const prev = ropePool[Math.max(0, i - 1)];
-    const next = ropePool[Math.min(n - 1, i + 1)];
+    const p = points[i];
+    const prev = points[Math.max(0, i - 1)];
+    const next = points[Math.min(n - 1, i + 1)];
     tubeT.set(next.x - prev.x, next.y - prev.y, next.z - prev.z);
     if (tubeT.lengthSq() < 1e-8) tubeT.set(0, 1, 0);
     else tubeT.normalize();
@@ -300,53 +326,51 @@ function writeTube(mesh, waterY) {
     }
     tubeB.crossVectors(tubeT, tubeS).normalize();
     tubePrev.copy(tubeS);
-    const height = p.y - waterY;
-    const nearWater = height <= 0.05 ? 1 : (height >= 0.42 ? 0 : 1 - (height - 0.05) / 0.37);
-    const handled = i < HITCH_N ? 0.7 : 0;
-    const wet = Math.max(handled, nearWater);
-    const wear = 0.05;
-    const rough = -0.02 - wet * 0.06;
-    for (let s = 0; s < TUBE_SIDES; s++) {
-      const beta = (s / TUBE_SIDES) * Math.PI * 2;
-      const ang = beta + ropeArc[i] * LAY;
+    const along = arc[i];
+    const pitch = along * lay * (1 + 0.08 * Math.sin(along * 5.5 + seed * 9));
+    const chafe = 0.5 + 0.5 * Math.sin(along * 7.5 + seed * 13);
+    const diam = girth * (1 + 0.045 * Math.sin(along * 11 + seed * 4));
+    const handled = part.name === 'span' ? 0 : 0.35;
+    for (let s = 0; s < sides; s++) {
+      const beta = (s / sides) * Math.PI * 2;
+      const ang = beta + pitch;
       const c = Math.cos(ang);
       const sn = Math.sin(ang);
       const lobe = 1 + LOBE * Math.cos(3 * ang);
       const dLobe = -LOBE * 3 * Math.sin(3 * ang);
-      let fray = 1;
-      if (i === 0) {
+      let yarn = 1 + 0.04 * Math.sin(s * 2.3 + along * 47 + seed * 6);
+      if (s % 3 === 0) yarn += 0.035;
+      if (chafe > 0.78) yarn += 0.05;
+      if (tail && i === 0) {
         const whisk = ((s * 5) % 7) / 6;
-        fray = 0.88 + whisk * 0.36;
+        yarn *= 0.86 + whisk * 0.4;
       }
-      const rad = ROPE_R * lobe * fray;
-      const dRad = ROPE_R * fray * dLobe;
+      const rad = ROPE_R * diam * lobe * yarn;
+      const dRad = ROPE_R * diam * yarn * dLobe;
       const rx = tubeS.x * c + tubeB.x * sn;
       const ry = tubeS.y * c + tubeB.y * sn;
       const rz = tubeS.z * c + tubeB.z * sn;
       const ax = tubeS.x * -sn + tubeB.x * c;
       const ay = tubeS.y * -sn + tubeB.y * c;
       const az = tubeS.z * -sn + tubeB.z * c;
-      const vi = i * TUBE_SIDES + s;
+      const vi = part.start + i * sides + s;
       const o = vi * 3;
       pa[o] = p.x + rx * rad;
       pa[o + 1] = p.y + ry * rad;
       pa[o + 2] = p.z + rz * rad;
-      const nx = rx * rad - ax * dRad + ax * 0.16;
-      const ny = ry * rad - ay * dRad + ay * 0.16;
-      const nz = rz * rad - az * dRad + az * 0.16;
+      const nx = rx * rad - ax * dRad + ax * 0.12;
+      const ny = ry * rad - ay * dRad + ay * 0.12;
+      const nz = rz * rad - az * dRad + az * 0.12;
       const nl = Math.hypot(nx, ny, nz) || 1;
       na[o] = nx / nl;
       na[o + 1] = ny / nl;
       na[o + 2] = nz / nl;
-      ua[vi * 2] = s / TUBE_SIDES;
-      ua[vi * 2 + 1] = ropeArc[i] / ROPE_V;
-      ak.setXYZW(vi, TILE.rope, wear, rough, 0.5);
+      ua[vi * 2] = s / sides;
+      ua[vi * 2 + 1] = along / ROPE_V;
+      ak.setXYZW(vi, TILE.rope, 0.05, -0.02 - handled * 0.08, seed);
     }
   }
-  pos.needsUpdate = true;
-  nrm.needsUpdate = true;
-  uv.needsUpdate = true;
-  ak.needsUpdate = true;
+  return arc[n - 1];
 }
 
 function curveMinY(a, b, sag) {
@@ -362,7 +386,54 @@ function curveMinY(a, b, sag) {
   return minY;
 }
 
-function writeCatenary(i0, i1, a, b, sag, sway) {
+function sampleArc(n, ang0, ang1, cx, cy, cz, radius, plane) {
+  const pts = [];
+  const steps = Math.max(1, n - 1);
+  for (let i = 0; i < n; i++) {
+    const ang = ang0 + (ang1 - ang0) * (i / steps);
+    if (plane === 'xz') {
+      pts.push({ x: cx + Math.sin(ang) * radius, y: cy, z: cz + Math.cos(ang) * radius });
+    } else {
+      pts.push({ x: cx, y: cy + Math.cos(ang) * radius, z: cz + Math.sin(ang) * radius });
+    }
+  }
+  return pts;
+}
+
+function sampleArch(n, a, b, lift) {
+  const pts = [];
+  const steps = Math.max(1, n - 1);
+  for (let i = 0; i < n; i++) {
+    const u = i / steps;
+    const bow = Math.sin(Math.PI * u) * lift;
+    pts.push({
+      x: a.x + (b.x - a.x) * u,
+      y: a.y + (b.y - a.y) * u + bow,
+      z: a.z + (b.z - a.z) * u,
+    });
+  }
+  return pts;
+}
+
+function hitchParts(ox, oy, oz, counts) {
+  const round = sampleArc(counts.round, 0.4, 0.4 + Math.PI * 1.2, ox, oy - 0.01, oz, 0.07, 'xz');
+  const diagEnd = { x: ox + 0.052, y: oy + 0.034, z: oz + 0.006 };
+  const diag = sampleArch(counts.diag, round[round.length - 1], diagEnd, 0.012);
+  const horn = sampleArc(counts.horn, -0.2, 2.15, ox + 0.055, oy + 0.004, oz, 0.04, 'yz');
+  const crossEnd = { x: ox - 0.05, y: oy + 0.016, z: oz + 0.03 };
+  const cross = sampleArch(counts.cross, horn[horn.length - 1], crossEnd, 0.008);
+  const lock = sampleArc(counts.lock, 0.35, 0.35 + Math.PI * 1.15, ox - 0.055, oy + 0.002, oz + 0.008, 0.04, 'yz');
+  const tip = lock[0];
+  const nxt = lock[1];
+  const tx = tip.x - nxt.x;
+  const ty = tip.y - nxt.y;
+  const tz = tip.z - nxt.z;
+  lock[0] = { x: tip.x + tx * 0.85, y: tip.y + ty * 0.85, z: tip.z + tz * 0.85 };
+  return { lock, cross, horn, diag, round, leave: round[0] };
+}
+
+function spanPoints(n, a, b, sag, sway) {
+  const pts = [];
   const cEnd = Math.cosh(COSH_K * 0.5);
   const denom = 1 - cEnd;
   const dx = b.x - a.x;
@@ -371,65 +442,52 @@ function writeCatenary(i0, i1, a, b, sag, sway) {
   const span = Math.hypot(dx, dz) || 1;
   const px = -dz / span;
   const pz = dx / span;
-  const steps = i1 - (i0 - 1);
-  for (let i = i0; i <= i1; i++) {
-    const u = (i - (i0 - 1)) / steps;
+  const steps = Math.max(1, n - 1);
+  for (let i = 0; i < n; i++) {
+    const u = i / steps;
     const dip = (Math.cosh(COSH_K * (u - 0.5)) - cEnd) / denom;
     const wobble = sway * Math.sin(Math.PI * u);
-    const p = ropePool[i];
-    p.x = a.x + dx * u + px * wobble;
-    p.y = a.y + dy * u - sag * dip;
-    p.z = a.z + dz * u + pz * wobble;
+    pts.push({
+      x: a.x + dx * u + px * wobble,
+      y: a.y + dy * u - sag * dip,
+      z: a.z + dz * u + pz * wobble,
+    });
   }
+  return pts;
 }
 
-function buildLine(cleat, end, sway, waterY, slack) {
-  const ox = cleat.x;
-  const oy = cleat.y + 0.008;
-  const oz = cleat.z;
-  // Bight over the near horn: tail, then a smooth hook down toward
-  // the camera, then the standing part. Tangents stay continuous.
-  const hornX = 0.06;
-  const loopR = 0.044;
-  const ang0 = -0.25;
-  const ang1 = 1.05;
-  const put = (i, x, y, z) => {
-    const p = ropePool[i];
-    p.x = ox + x;
-    p.y = oy + y;
-    p.z = oz + z;
-  };
-  const yAt = (ang) => Math.cos(ang) * loopR;
-  const zAt = (ang) => Math.sin(ang) * loopR;
-  const tY = -Math.sin(ang0);
-  const tZ = Math.cos(ang0);
-  put(0, hornX + 0.01, yAt(ang0) - tY * 0.034, zAt(ang0) - tZ * 0.034);
-  put(1, hornX + 0.004, yAt(ang0) - tY * 0.016, zAt(ang0) - tZ * 0.016);
-  for (let j = 0; j < 12; j++) {
-    const ang = ang0 + (ang1 - ang0) * (j / 11);
-    put(2 + j, hornX, yAt(ang), zAt(ang));
-  }
-  const eY = -Math.sin(ang1);
-  const eZ = Math.cos(ang1);
-  for (let k = 1; k <= 4; k++) {
-    put(
-      13 + k,
-      hornX * (1 - k / 5),
-      yAt(ang1) + eY * 0.028 * k - k * k * 0.003,
-      zAt(ang1) + eZ * 0.032 * k
-    );
-  }
-  const a = ropePool[HITCH_N - 1];
-  const span = Math.hypot(end.x - a.x, end.z - a.z);
+function writeLine(mesh, cleat, end, sway, waterY, slack, seed) {
+  const counts = {};
+  const layout = mesh.userData.layout;
+  for (let i = 0; i < layout.length; i++) counts[layout[i].name] = layout[i].rings;
+  const hitch = hitchParts(cleat.x, cleat.y + 0.008, cleat.z, counts);
+  const spanLen = Math.hypot(end.x - hitch.leave.x, end.z - hitch.leave.z);
   let sag = slack
-    ? Math.min(0.62, Math.max(0.22, span * 0.09))
-    : Math.min(0.42, Math.max(0.14, span * 0.045));
+    ? Math.min(0.7, Math.max(0.28, spanLen * 0.1))
+    : Math.min(0.55, Math.max(0.2, spanLen * 0.06));
   const floorY = waterY + 0.02;
   for (let i = 0; i < 6; i++) {
-    if (curveMinY(a, end, sag) >= floorY - 1e-3) break;
+    if (curveMinY(hitch.leave, end, sag) >= floorY - 1e-3) break;
     sag *= 0.7;
   }
-  writeCatenary(HITCH_N, TUBE_RINGS - 1, a, end, Math.max(0.045, sag), sway);
+  const parts = {
+    lock: hitch.lock,
+    cross: hitch.cross,
+    horn: hitch.horn,
+    diag: hitch.diag,
+    round: hitch.round,
+    span: spanPoints(counts.span, hitch.leave, end, Math.max(0.05, sag), sway),
+  };
+  let arc = 0;
+  for (let i = 0; i < layout.length; i++) {
+    const part = layout[i];
+    arc = writePart(mesh, part, parts[part.name], arc, seed, part.name === 'lock');
+  }
+  const geo = mesh.geometry;
+  geo.getAttribute('position').needsUpdate = true;
+  geo.getAttribute('normal').needsUpdate = true;
+  geo.getAttribute('uv').needsUpdate = true;
+  geo.getAttribute('aKit').needsUpdate = true;
 }
 
 export function installQuayEdge(deps) {
@@ -537,31 +595,41 @@ float ropeStrand = floor(ropeAround * 3.0);
 float ropeN = fract(sin(dot(floor(vRopeUv * vec2(3.0, 14.0)), vec2(127.1, 311.7))) * 43758.5453);
 float ropeUp = clamp(vRopeN.y, 0.0, 1.0);
 float ropeCrown = 1.0 - ropeGroove;
-float ropeSlime = smoothstep(0.16, -0.34, vKitWorld.y);
-float ropeHandled = clamp(-vKit.z / 0.16, 0.0, 1.0);
-float ropeWet = max(ropeSlime, ropeHandled * 0.35);
-float ropeDrip = smoothstep(0.28, -0.02, vKitWorld.y) * smoothstep(-0.5, -0.08, vKitWorld.y);
-ropeDrip *= ropeCrown * smoothstep(0.2, 0.82, fract(vRopeUv.y * 4.5 + ropeAround * 1.7 + ropeN));
+float ropeH = vKitWorld.y - uRopeWater;
+float ropeBand = 1.0 - smoothstep(0.32, 0.48, ropeH);
+float ropeStreak = smoothstep(0.22, 0.62, fract(vRopeUv.y * 5.5 + ropeAround * 1.6));
+ropeStreak *= smoothstep(0.05, 0.45, fract(sin(floor(vRopeUv.y * 3.5 + ropeN * 4.0) * 19.2) * 91.7));
+float ropeAlgae = smoothstep(0.42, 0.72, fract(sin(dot(floor(vRopeUv * vec2(1.6, 4.5) + ropeN), vec2(41.3, 17.7))) * 43758.5));
+float ropeChafe = smoothstep(0.7, 0.92, fract(sin(dot(floor(vRopeUv * vec2(1.4, 3.6)), vec2(19.1, 73.4))) * 43758.5));
 diffuseColor.rgb *= mix(1.0, 0.34, ropeGroove);
 diffuseColor.rgb *= mix(0.94, 1.05, ropeStrand / 2.0);
 diffuseColor.rgb *= 0.94 + 0.08 * ropeN;
-float ropeBleach = ropeUp * ropeCrown * (0.4 + 0.6 * ropeN);
-diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.55, 1.38, 1.08) + vec3(0.04, 0.035, 0.02), ropeBleach * 0.75);
-diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.42, 0.50, 0.36), ropeWet);
-diffuseColor.rgb += vec3(0.045, 0.05, 0.038) * ropeDrip;
-float ropeFray = smoothstep(0.07, 0.0, vRopeUv.y);
-diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.78, 0.66, 0.46), ropeFray * 0.55);
+float ropeBleach = ropeUp * ropeCrown * (0.35 + 0.65 * ropeN);
+diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.5, 1.32, 1.05) + vec3(0.04, 0.03, 0.015), ropeBleach * 0.7);
+diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.22, 1.1, 0.86), ropeChafe * ropeCrown);
+vec3 ropeSlime = mix(vec3(0.22, 0.48, 0.16), vec3(0.08, 0.28, 0.08), ropeAlgae);
+float ropeWetMix = ropeBand * max(ropeStreak, ropeAlgae * 0.75);
+diffuseColor.rgb = mix(diffuseColor.rgb, ropeSlime * (0.55 + 0.45 * ropeCrown), ropeWetMix);
+float ropeLine = smoothstep(0.0, 0.012, ropeH) * (1.0 - smoothstep(0.018, 0.05, ropeH));
+diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.62, 0.66, 0.46), ropeLine * 0.9);
+float ropeBead = smoothstep(0.84, 0.98, fract(sin(dot(floor(vRopeUv * vec2(9.0, 24.0)), vec2(12.9, 45.2))) * 910.1));
+ropeBead *= smoothstep(0.05, -0.35, vRopeN.y) * ropeBand;
+diffuseColor.rgb += vec3(0.07, 0.08, 0.055) * ropeBead;
+float ropeFray = smoothstep(0.045, 0.0, vRopeUv.y);
+diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.78, 0.66, 0.46), ropeFray * 0.5);
 float ropeBelly = clamp(-vRopeN.y, 0.0, 1.0);
-diffuseColor.rgb *= mix(1.0, 0.62, ropeBelly * 0.55);
+diffuseColor.rgb *= mix(1.0, 0.72, ropeBelly * 0.4);
 `;
+    ropeMat.userData.water = { value: WATER_Y };
     ropeMat.onBeforeCompile = (shader) => {
       if (prev) prev(shader);
+      shader.uniforms.uRopeWater = ropeMat.userData.water;
       shader.vertexShader = 'varying vec2 vRopeUv;\nvarying vec3 vRopeN;\n' + shader.vertexShader;
       shader.vertexShader = shader.vertexShader.replace(
         '#include <uv_vertex>',
         '#include <uv_vertex>\n' + ROPE_VERT
       );
-      shader.fragmentShader = 'varying vec2 vRopeUv;\nvarying vec3 vRopeN;\n' + shader.fragmentShader;
+      shader.fragmentShader = 'uniform float uRopeWater;\nvarying vec2 vRopeUv;\nvarying vec3 vRopeN;\n' + shader.fragmentShader;
       shader.fragmentShader = shader.fragmentShader
         .replace(
           '#include <roughnessmap_fragment>',
@@ -569,7 +637,7 @@ diffuseColor.rgb *= mix(1.0, 0.62, ropeBelly * 0.55);
         )
         .replace(
           'roughnessFactor = clamp(roughnessFactor + (kitN - 0.5) * 0.16 + vKit.z + kitWear * 0.1, 0.05, 1.0);',
-          'roughnessFactor = clamp(roughnessFactor + (kitN - 0.5) * 0.06 + vKit.z * 0.2, 0.5, 1.0);\n  roughnessFactor = clamp(mix(roughnessFactor, 0.97, ropeGroove) - ropeDrip * 0.18 + (ropeN - 0.5) * 0.08, 0.46, 1.0);'
+          'roughnessFactor = clamp(roughnessFactor + (kitN - 0.5) * 0.06 + vKit.z * 0.2, 0.5, 1.0);\n  roughnessFactor = clamp(mix(roughnessFactor, 0.97, ropeGroove) - ropeBead * 0.22 - ropeBand * ropeStreak * 0.08 + (ropeN - 0.5) * 0.08, 0.42, 1.0);'
         )
         .replace(
           '#include <metalnessmap_fragment>',
@@ -577,12 +645,12 @@ diffuseColor.rgb *= mix(1.0, 0.62, ropeBelly * 0.55);
         )
         .replace(
           '#include <emissivemap_fragment>',
-          '#include <emissivemap_fragment>\n  totalEmissiveRadiance *= mix(1.0, 0.45, ropeWet);\n'
+          '#include <emissivemap_fragment>\n  totalEmissiveRadiance *= mix(1.0, 0.55, clamp(ropeWetMix, 0.0, 1.0));\n'
         );
     };
     ropeMat.customProgramCacheKey = function ropeLaidKey() {
       const base = prevKey ? prevKey.call(this) : '';
-      return base + '|rope-laid-v2';
+      return base + '|rope-laid-v3';
     };
     ropeMat.needsUpdate = true;
   }
@@ -870,9 +938,14 @@ diffuseColor.rgb *= mix(1.0, 0.62, ropeBelly * 0.55);
   }
   const lines = [];
   for (let i = 0; i < taut.length + slack.length; i++) {
-    const mesh = makeTube(ropeMat);
-    root.add(mesh);
-    lines.push(mesh);
+    const seed = hash01(i + 0.4, 4.2);
+    const near = makeRope(ropeMat, NEAR_PARTS);
+    const far = makeRope(ropeMat, FAR_PARTS);
+    near.userData.seed = seed;
+    far.userData.seed = seed;
+    far.visible = false;
+    root.add(near, far);
+    lines.push({ near, far, seed });
   }
 
   const ropeShadowGeo = new THREE.CircleGeometry(0.18, 12);
@@ -926,18 +999,31 @@ diffuseColor.rgb *= mix(1.0, 0.62, ropeBelly * 0.55);
 
   function bowOf(index) {
     const pose = window.__harborCraft && window.__harborCraft.pose ? window.__harborCraft.pose() : null;
+    const row = pose && pose[index];
+    // Fleet will publish pose()[i].bow as a world point. It is not built yet.
+    if (row && row.bow && typeof row.bow.x === 'number') {
+      return { x: row.bow.x, y: row.bow.y, z: row.bow.z };
+    }
     const hull = hullU[index] && hullU[index].value;
     const ext = extU[index] && extU[index].value;
-    const row = pose && pose[index];
     if (!hull || !ext || !row || hull.w < 0.5) return null;
     const yaw = hull.z;
     const reach = ext.x * 0.92;
     return {
       x: hull.x + Math.sin(yaw) * reach,
       z: hull.y + Math.cos(yaw) * reach,
-      // Follow-up for Fleet: pose() has no bow. Stand-in until a bow point is published.
       y: row.y + 0.08,
     };
+  }
+
+  function showLine(spec, cleat, end, sway, slack) {
+    const dx = camera.position.x - cleat.x;
+    const dy = camera.position.y - cleat.y;
+    const dz = camera.position.z - cleat.z;
+    const near = dx * dx + dy * dy + dz * dz < LOD_NEAR;
+    spec.near.visible = near;
+    spec.far.visible = !near;
+    writeLine(near ? spec.near : spec.far, cleat, end, sway, WATER_Y, slack, spec.seed);
   }
 
   function updateLines(t) {
@@ -945,21 +1031,25 @@ diffuseColor.rgb *= mix(1.0, 0.62, ropeBelly * 0.55);
     let n = 0;
     for (let i = 0; i < taut.length; i++) {
       const spec = taut[i];
-      const mesh = lines[n++];
-      if (!spec.cleat) { mesh.visible = false; continue; }
+      const specMesh = lines[n++];
+      if (!spec.cleat) {
+        specMesh.near.visible = false;
+        specMesh.far.visible = false;
+        continue;
+      }
       const bow = bowOf(i);
-      if (!bow) { mesh.visible = false; continue; }
-      mesh.visible = true;
+      if (!bow) {
+        specMesh.near.visible = false;
+        specMesh.far.visible = false;
+        continue;
+      }
       const a = { x: spec.cleat.x, y: spec.cleat.y + 0.12, z: spec.cleat.z };
       const sway = 0.04 * Math.sin(Math.PI * 2 * 0.1 * time + spec.phase);
-      const end = { x: bow.x, y: WATER_Y + 0.08, z: bow.z };
-      buildLine(a, end, sway, WATER_Y, false);
-      writeTube(mesh, WATER_Y);
+      showLine(specMesh, a, { x: bow.x, y: bow.y, z: bow.z }, sway, false);
     }
     for (let i = 0; i < slack.length; i++) {
       const spec = slack[i];
-      const mesh = lines[n++];
-      mesh.visible = true;
+      const specMesh = lines[n++];
       const a = { x: spec.cleat.x, y: spec.cleat.y + 0.12, z: spec.cleat.z };
       const side = spec.cleat.baseX >= 0 ? 1 : -1;
       const b = {
@@ -968,8 +1058,7 @@ diffuseColor.rgb *= mix(1.0, 0.62, ropeBelly * 0.55);
         z: spec.cleat.z + 1.05,
       };
       const sway = 0.04 * Math.sin(Math.PI * 2 * 0.1 * time + spec.phase);
-      buildLine(a, b, sway, WATER_Y, true);
-      writeTube(mesh, WATER_Y);
+      showLine(specMesh, a, b, sway, true);
     }
   }
 
