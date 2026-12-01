@@ -142,6 +142,9 @@ const mistMat = new THREE.ShaderMaterial({
       vAlpha = dens.r * 0.62 + dens.g * 0.42;
       // Spray stays in the basin. The promenade (and the gold plate) stay dry.
       vAlpha *= smoothstep(5.35, 6.15, p.z);
+      // Low spray sits on the sheet and read as soft cloud blotches on the
+      // water. Keep it thin near the surface; higher mist is unchanged.
+      vAlpha *= mix(0.3, 1.0, smoothstep(0.6, 3.2, p.y));
       vCol = mix(vec3(0.54, 0.48, 0.72), vec3(0.94, 0.76, 0.29), dens.g);
       vCol = mix(vCol, vec3(1.0, 0.55, 0.28), dens.b * 0.55);
     }
