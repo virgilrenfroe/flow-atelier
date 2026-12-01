@@ -278,7 +278,7 @@ export function installHarborCraft(deps) {
     // Two strips that meet at the chine but do not share vertices, so the
     // chine stays a crease instead of a smoothed blob.
     const pr = harborProfile(spec);
-    const S = 28;
+    const S = 22;
     const chineV = pr.section === 'round' ? 0.5 : pr.chineV;
     const nBot = 7;
     const nTop = 6;
@@ -503,48 +503,86 @@ export function installHarborCraft(deps) {
   // Baked roles (tube, vinyl, glass, metal, marks) stay at white so the atlas color holds.
   const HARBOR_BOAT_TINT = { hull: 1, deck: 1, console: 1, roof: 1 };
   const harborBoatMats = [];
+  const harborRoleMats = [];
   const harborBoatSheets = { rib: null, tender: null, cabin: null };
   const harborAtlasPx = { rib: 0, tender: 0, cabin: 0 };
+
+  // One lit material per type and surface state carries every finish on a
+  // boat. What used to be separate materials (tint, metalness, glow, normal
+  // strength) rides on vertex attributes, set when the boat is merged, so a
+  // hull is a couple of draws instead of one per finish.
+  function harborBoatShade(shader) {
+    const normalChunk = THREE.ShaderChunk.normal_fragment_maps;
+    const normalFin = normalChunk.indexOf('mapN.xy *= normalScale;') >= 0
+      ? normalChunk.replace('mapN.xy *= normalScale;', 'mapN.xy *= vBoatMN.y;')
+      : '#include <normal_fragment_maps>';
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec3 aBoatEmi;\nattribute vec2 aBoatMN;\nvarying vec3 vBoatEmi;\nvarying vec2 vBoatMN;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvBoatEmi = aBoatEmi;\nvBoatMN = aBoatMN;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vBoatEmi;\nvarying vec2 vBoatMN;')
+      .replace('#include <emissivemap_fragment>',
+        '#ifdef USE_EMISSIVEMAP\n  totalEmissiveRadiance = vBoatEmi * texture2D( emissiveMap, vEmissiveMapUv ).rgb;\n#else\n  totalEmissiveRadiance = vBoatEmi;\n#endif')
+      .replace('#include <metalnessmap_fragment>', 'float metalnessFactor = vBoatMN.x;')
+      .replace('#include <normal_fragment_maps>', normalFin);
+  }
+  function harborBoatShared(kind, side, poly) {
+    const key = kind + '|' + side + '|' + poly;
+    for (let i = 0; i < harborBoatMats.length; i++) {
+      if (harborBoatMats[i].key === key) return harborBoatMats[i].mat;
+    }
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.62,
+      metalness: 0.03,
+      side,
+      polygonOffset: true,
+      polygonOffsetFactor: poly,
+      polygonOffsetUnits: -2,
+    });
+    mat.onBeforeCompile = harborBoatShade;
+    mat.customProgramCacheKey = () => 'harbor-boat-fin-v1';
+    mat.name = 'harbor-boat-' + kind;
+    const entry = { key, kind, mat };
+    harborBoatMats.push(entry);
+    const sheet = harborBoatSheets[kind];
+    if (sheet) harborBindBoatMat(entry, sheet);
+    return mat;
+  }
 
   function harborBindBoatMat(entry, sheet) {
     const mat = entry.mat;
     mat.map = sheet.color;
     mat.normalMap = sheet.normal;
-    const n = entry.role === 'deck' ? 1.25 : entry.role === 'hull' ? 0.95 : 0.6;
-    mat.normalScale.set(n, n);
     mat.roughnessMap = sheet.rough;
     mat.roughness = 1;
     mat.emissiveMap = sheet.emit;
     mat.needsUpdate = true;
   }
 
+  // A role is a finish description. The material it returns is never drawn;
+  // harborMergeBoat reads it and bakes it into the boat's vertex attributes.
   function harborBoatRole(kind, role, hex, opts) {
     const tinted = !!HARBOR_BOAT_TINT[role];
     const colorHex = tinted ? (hex >>> 0) : 0xffffff;
     const side = (opts && opts.side) || THREE.FrontSide;
-    const key = kind + ':' + role + ':' + (colorHex >>> 0) + ':' + side;
-    for (let i = 0; i < harborBoatMats.length; i++) {
-      if (harborBoatMats[i].key === key) return harborBoatMats[i].mat;
-    }
     const color = new THREE.Color(colorHex);
     if (role === 'deck') color.multiplyScalar(0.94);
     const glass = role === 'glass';
     const metal = role === 'metal';
-    const mat = new THREE.MeshStandardMaterial({
-      color,
-      roughness: glass ? 0.18 : role === 'hull' ? 0.36 : 0.62,
-      metalness: metal ? 0.7 : role === 'cowl' ? 0.2 : 0.03,
-      emissive: glass ? 0xffb15e : 0xfff1dc,
-      emissiveIntensity: glass ? 0.62 : role === 'mark' ? 0.16 : 0.035,
-      side,
-      polygonOffset: true,
-      polygonOffsetFactor: role === 'deck' ? -2 : -1.4,
-      polygonOffsetUnits: -2,
-    });
-    const entry = { key, kind, role, mat };
-    harborBoatMats.push(entry);
-    const sheet = harborBoatSheets[kind];
-    if (sheet) harborBindBoatMat(entry, sheet);
+    const metalness = metal ? 0.7 : 0.03;
+    const ei = glass ? 0.62 : role === 'mark' ? 0.16 : 0.035;
+    const poly = role === 'deck' ? -2 : -1.4;
+    const n = role === 'deck' ? 1.25 : role === 'hull' ? 0.95 : 0.6;
+    const emi = new THREE.Color(glass ? 0xffb15e : 0xfff1dc).multiplyScalar(ei);
+    const key = [kind, color.getHexString(), metalness, emi.getHexString(), poly, n, side].join(':');
+    for (let i = 0; i < harborRoleMats.length; i++) {
+      if (harborRoleMats[i].userData.boatFin.key === key) return harborRoleMats[i];
+    }
+    const mat = new THREE.MeshBasicMaterial();
+    mat.userData.boatFin = { key, kind, side, poly, color, emi, metalness, n };
+    harborRoleMats.push(mat);
     return mat;
   }
   const HARBOR_DECK_Y = 0.052;
@@ -892,13 +930,13 @@ export function installHarborCraft(deps) {
   function harborRibCollar(spec, sheerS, sheerP, radius) {
     const curve = harborRibCollarPath(spec, sheerS, sheerP, radius);
     const group = new THREE.Group();
-    const geo = harborSweptTube(curve.getPoints(110), radius, 18, 8, harborDProfile);
+    const geo = harborSweptTube(curve.getPoints(64), radius, 14, 8, harborDProfile);
     harborStampRepeat(geo, 1, 0, 5);
     const mesh = new THREE.Mesh(geo, harborBoatRole(spec.kind, 'tube'));
     mesh.name = 'rib-collar';
     group.add(mesh);
     // Rubbing strake on the outboard equator, and the tube end cones.
-    const pts = curve.getPoints(110);
+    const pts = curve.getPoints(64);
     const strake = [];
     for (let i = 0; i < pts.length; i++) {
       const a = pts[Math.max(0, i - 1)];
@@ -912,7 +950,7 @@ export function installHarborCraft(deps) {
         pts[i].z + (tx / tl) * radius * 0.97,
       ));
     }
-    const sGeo = harborSweptTube(strake.slice(6, -6), radius * 0.16, 6, 0);
+    const sGeo = harborSweptTube(strake.slice(4, -4), radius * 0.16, 5, 0);
     harborStampRepeat(sGeo, 2, 0, 9);
     const sMesh = new THREE.Mesh(sGeo, harborBoatRole(spec.kind, 'trim'));
     sMesh.name = 'rib-rubstrake';
@@ -920,7 +958,7 @@ export function installHarborCraft(deps) {
     const rubber = harborBoatRole(spec.kind, 'rubber');
     for (const end of [pts[0], pts[pts.length - 1]]) {
       const cone = new THREE.Mesh(
-        harborStampBoat(new THREE.SphereGeometry(radius * 0.62, 12, 8), 3, 2),
+        harborStampBoat(new THREE.SphereGeometry(radius * 0.62, 9, 6), 3, 2),
         rubber,
       );
       cone.scale.set(1, 1, 0.8);
@@ -978,17 +1016,17 @@ export function installHarborCraft(deps) {
   const harborCleatGeo = (() => {
     const L = HARBOR_CLEAT_L;
     const parts = [];
-    const base = new THREE.CylinderGeometry(0.011, 0.012, 0.004, 12);
+    const base = new THREE.CylinderGeometry(0.011, 0.012, 0.004, 8);
     base.scale(1, 1, (L * 0.62) / 0.024);
     base.translate(0, 0.002, 0);
     parts.push(base);
     for (const z of [-L * 0.2, L * 0.2]) {
-      const post = new THREE.CylinderGeometry(0.0042, 0.0062, 0.013, 8);
+      const post = new THREE.CylinderGeometry(0.0042, 0.0062, 0.013, 6, 1, true);
       post.translate(0, 0.0105, z);
       parts.push(post);
     }
     for (const sign of [-1, 1]) {
-      const horn = new THREE.CylinderGeometry(0.0024, 0.0058, L * 0.5, 8);
+      const horn = new THREE.CylinderGeometry(0.0024, 0.0058, L * 0.5, 6);
       horn.rotateX(sign * Math.PI / 2);
       horn.translate(0, HARBOR_CLEAT_H, sign * L * 0.25);
       parts.push(horn);
@@ -1184,7 +1222,7 @@ export function installHarborCraft(deps) {
       pts.push(new THREE.Vector3(p.x + radius * 0.35, p.y, p.z));
     }
     const curve = new THREE.CatmullRomCurve3(pts);
-    const geo = new THREE.TubeGeometry(curve, 56, radius, 5, false);
+    const geo = new THREE.TubeGeometry(curve, 44, radius, 4, false);
     harborStampRepeat(geo, 2, 0, 5);
     const mesh = new THREE.Mesh(geo, harborBoatRole(spec.kind, 'trim'));
     mesh.name = 'rub-rail';
@@ -1417,11 +1455,11 @@ export function installHarborCraft(deps) {
     group.add(whip);
     // Nav lights on the hardtop edge, red to port and green to starboard.
     const fwd = T[1];
-    const port = new THREE.Mesh(new THREE.SphereGeometry(0.011, 8, 6), harborPortMat);
+    const port = new THREE.Mesh(new THREE.SphereGeometry(0.011, 6, 4), harborPortMat);
     port.position.set(-fwd[0] - c.over * 0.5, deckY + c.H + 0.012, fwd[2]);
     port.layers.enable(BLOOM_LAYER);
     group.add(port);
-    const stbd = new THREE.Mesh(new THREE.SphereGeometry(0.011, 8, 6), harborStbdMat);
+    const stbd = new THREE.Mesh(new THREE.SphereGeometry(0.011, 6, 4), harborStbdMat);
     stbd.position.set(fwd[0] + c.over * 0.5, deckY + c.H + 0.012, fwd[2]);
     stbd.layers.enable(BLOOM_LAYER);
     group.add(stbd);
@@ -1432,6 +1470,109 @@ export function installHarborCraft(deps) {
     harborOutboard(group, spec);
     harborScuppers(group, spec);
     if (spec.crate) harborCooler(group, spec, deckY, -spec.beam * 0.16, -spec.length * 0.36, 0.13);
+  }
+
+  // Bake a finished boat into a few meshes. Every part is static inside the
+  // hull frame, so the group only ever moves as a whole. Parts that use a role
+  // finish merge into one mesh per (type, side, polygon offset), with the
+  // finish carried per vertex; anything else merges by material.
+  function harborMergeBoat(group) {
+    group.updateMatrixWorld(true);
+    const inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
+    const buckets = new Map();
+    const parts = [];
+    group.traverse((o) => { if (o.isMesh) parts.push(o); });
+    parts.forEach((o) => {
+      const fin = o.material.userData && o.material.userData.boatFin;
+      const base = fin ? ('fin|' + fin.kind + '|' + fin.side + '|' + fin.poly) : o.material.uuid;
+      const key = [base, o.layers.mask, o.castShadow ? 1 : 0, o.receiveShadow ? 1 : 0].join('|');
+      let b = buckets.get(key);
+      if (!b) { b = { first: o, fin: !!fin, list: [] }; buckets.set(key, b); }
+      b.list.push(o);
+    });
+    const merged = [];
+    buckets.forEach((b) => {
+      const first = b.first;
+      const geos = b.list.map((o) => {
+        const g = o.geometry.clone();
+        g.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld));
+        const n = g.getAttribute('position').count;
+        if (b.fin) {
+          const f = o.material.userData.boatFin;
+          const col = new Float32Array(n * 3);
+          const emi = new Float32Array(n * 3);
+          const mn = new Float32Array(n * 2);
+          for (let i = 0; i < n; i++) {
+            col[i * 3] = f.color.r; col[i * 3 + 1] = f.color.g; col[i * 3 + 2] = f.color.b;
+            emi[i * 3] = f.emi.r; emi[i * 3 + 1] = f.emi.g; emi[i * 3 + 2] = f.emi.b;
+            mn[i * 2] = f.metalness; mn[i * 2 + 1] = f.n;
+          }
+          g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+          g.setAttribute('aBoatEmi', new THREE.BufferAttribute(emi, 3));
+          g.setAttribute('aBoatMN', new THREE.BufferAttribute(mn, 2));
+        }
+        return g;
+      });
+      geos.forEach((g) => {
+        if (!g.getAttribute('tangent') && g.getAttribute('uv') && g.getAttribute('normal') && g.index) {
+          try { g.computeTangents(); } catch (err) { /* keep the derivative basis */ }
+        }
+      });
+      const names = ['position', 'normal', 'uv', 'tangent', 'color', 'aBoatEmi', 'aBoatMN'].filter((n) =>
+        geos.every((g) => !!g.getAttribute(n)));
+      let verts = 0;
+      let idx = 0;
+      geos.forEach((g) => {
+        verts += g.getAttribute('position').count;
+        idx += g.index ? g.index.count : g.getAttribute('position').count;
+      });
+      const out = new THREE.BufferGeometry();
+      names.forEach((n) => {
+        const size = geos[0].getAttribute(n).itemSize;
+        const arr = new Float32Array(verts * size);
+        let at = 0;
+        geos.forEach((g) => {
+          const a = g.getAttribute(n);
+          for (let i = 0; i < a.count; i++) {
+            for (let c = 0; c < size; c++) arr[at++] = a.array[i * a.itemSize + c];
+          }
+        });
+        out.setAttribute(n, new THREE.BufferAttribute(arr, size));
+      });
+      const index = verts > 65535 ? new Uint32Array(idx) : new Uint16Array(idx);
+      let io = 0;
+      let vo = 0;
+      geos.forEach((g) => {
+        const count = g.getAttribute('position').count;
+        if (g.index) { for (let i = 0; i < g.index.count; i++) index[io++] = vo + g.index.getX(i); }
+        else { for (let i = 0; i < count; i++) index[io++] = vo + i; }
+        vo += count;
+        g.dispose();
+      });
+      out.setIndex(new THREE.BufferAttribute(index, 1));
+      out.computeBoundingSphere();
+      const fin = first.material.userData && first.material.userData.boatFin;
+      const mesh = new THREE.Mesh(out, fin ? harborBoatShared(fin.kind, fin.side, fin.poly) : first.material);
+      mesh.name = first.name && first.name !== '' ? first.name : 'boat-part';
+      mesh.renderOrder = first.renderOrder;
+      mesh.layers.mask = first.layers.mask;
+      mesh.castShadow = first.castShadow;
+      mesh.receiveShadow = first.receiveShadow;
+      merged.push(mesh);
+    });
+    parts.forEach((o) => { o.geometry.dispose(); if (o.parent) o.parent.remove(o); });
+    // Drop the emptied sub-groups (lights and other direct children stay),
+    // then hang the merged meshes off the hull group.
+    const prune = (o) => {
+      for (let i = o.children.length - 1; i >= 0; i--) {
+        const ch = o.children[i];
+        prune(ch);
+        if (ch.isGroup && ch.children.length === 0) o.remove(ch);
+      }
+    };
+    prune(group);
+    merged.forEach((m) => group.add(m));
+    return merged.length;
   }
 
   function harborAddBoat(spec) {
@@ -1454,6 +1595,7 @@ export function installHarborCraft(deps) {
     // Horn cleats at the bow, both stern quarters and both shoulders. The
     // quay-edge rope module reads pose()[i].bow / .stern and draws the lines.
     const attach = harborFitCleats(group, spec, hull);
+    harborMergeBoat(group);
 
     group.position.set(spec.x, WATER_Y, spec.z);
     group.rotation.y = spec.yaw;
@@ -1692,7 +1834,7 @@ export function installHarborCraft(deps) {
       )
       .replace(
         '#include <uv_vertex>',
-        '#include <uv_vertex>\n#ifdef USE_MAP\nvMapUv.y = (vMapUv.y + aSkin) * 0.25;\n#endif\n'
+        '#include <uv_vertex>\n#ifdef USE_MAP\nvMapUv = ( mapTransform * vec3( uv.x, ( uv.y + aSkin ) * 0.25, 1.0 ) ).xy;\n#endif\n'
       )
       .replace(
         '#include <begin_vertex>',
@@ -1706,7 +1848,7 @@ export function installHarborCraft(deps) {
       );
     harborFishMat.userData.shader = shader;
   };
-  harborFishMat.customProgramCacheKey = () => 'harbor-fish-atlas-v1';
+  harborFishMat.customProgramCacheKey = () => 'harbor-fish-atlas-v2';
 
   const harborFishMesh = new THREE.InstancedMesh(harborFishGeo, harborFishMat, harborFishPaths.length);
   harborFishMesh.name = 'harbor-fish';
@@ -1744,42 +1886,57 @@ export function installHarborCraft(deps) {
     };
     if (harborAtlasPx.rib && harborAtlasPx.tender && harborAtlasPx.cabin) craft.finish = 'boat-atlas';
   }
+  // Every boat sheet and the fish skin live in two packed images (see
+  // 06-intermediate-assets/pack-boat-atlases.py): one sRGB, one linear data.
+  // Each map is a clone of the image with its own offset/repeat. Clones share
+  // one source, so the GPU holds two uploads for all of it.
+  const HARBOR_PACK = {
+    srgb: [2048, 2560],
+    data: [2048, 2048],
+    color: { rib: [0, 0, 1024, 1024], tender: [1024, 0, 1024, 1024], cabin: [0, 1024, 1024, 1024] },
+    emit: { rib: [0, 2048, 512, 512], tender: [512, 2048, 512, 512], cabin: [1024, 2048, 512, 512] },
+    normal: { rib: [0, 0, 1024, 1024], tender: [1024, 0, 1024, 1024], cabin: [0, 1024, 1024, 1024] },
+    rough: { rib: [1024, 1024, 512, 512], tender: [1536, 1024, 512, 512], cabin: [1024, 1536, 512, 512] },
+    fish: [1024, 1024, 1024, 512],
+  };
+  function harborRegion(base, size, r) {
+    const t = base.clone();
+    t.offset.set(r[0] / size[0], 1 - (r[1] + r[3]) / size[1]);
+    t.repeat.set(r[2] / size[0], r[3] / size[1]);
+    t.needsUpdate = true;
+    return t;
+  }
   if (atlasLoader && atlasBase) {
-    const boatStems = { rib: 'modern-rib', tender: 'modern-tender', cabin: 'modern-cabin' };
-    Object.keys(boatStems).forEach((kind) => {
-      const stem = boatStems[kind];
-      const q = '?boat=4';
-      Promise.all([
-        atlasLoader.loadAsync(new URL(stem + '-atlas.png' + q, atlasBase).href),
-        atlasLoader.loadAsync(new URL(stem + '-normal.png' + q, atlasBase).href),
-        atlasLoader.loadAsync(new URL(stem + '-rough.png' + q, atlasBase).href),
-        atlasLoader.loadAsync(new URL(stem + '-emissive.png' + q, atlasBase).href),
-      ]).then(([color, normal, rough, emit]) => {
+    const q = '?boat=5';
+    Promise.all([
+      atlasLoader.loadAsync(new URL('boat-pack-srgb.png' + q, atlasBase).href),
+      atlasLoader.loadAsync(new URL('boat-pack-data.png' + q, atlasBase).href),
+    ]).then(([srgb, data]) => {
+      harborPrepBoatColor(srgb);
+      harborPrepBoatData(data);
+      ['rib', 'tender', 'cabin'].forEach((kind) => {
+        const P = HARBOR_PACK;
         const sheet = {
-          color: harborPrepBoatColor(color),
-          normal: harborPrepBoatData(normal),
-          rough: harborPrepBoatData(rough),
-          emit: harborPrepBoatColor(emit),
+          color: harborRegion(srgb, P.srgb, P.color[kind]),
+          emit: harborRegion(srgb, P.srgb, P.emit[kind]),
+          normal: harborRegion(data, P.data, P.normal[kind]),
+          rough: harborRegion(data, P.data, P.rough[kind]),
         };
         harborBoatSheets[kind] = sheet;
-        harborAtlasPx[kind] = color.image ? color.image.width : 1;
+        harborAtlasPx[kind] = P.color[kind][2];
         for (let i = 0; i < harborBoatMats.length; i++) {
           if (harborBoatMats[i].kind === kind) harborBindBoatMat(harborBoatMats[i], sheet);
         }
-        harborPublishAtlases();
-      }).catch((err) => {
-        console.warn('Harbor boat atlas failed', kind, err);
       });
-    });
-    atlasLoader.load(new URL('fish-atlas.png?craft=2', atlasBase).href, (tex) => {
-      tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = 8;
-      tex.wrapS = THREE.ClampToEdgeWrapping;
-      tex.wrapT = THREE.ClampToEdgeWrapping;
-      tex.needsUpdate = true;
-      harborFishMat.map = tex;
+      const fishTex = harborRegion(srgb, HARBOR_PACK.srgb, HARBOR_PACK.fish);
+      const placeholder = harborFishMat.map;
+      harborFishMat.map = fishTex;
       harborFishMat.needsUpdate = true;
-      if (window.__harborCraft) window.__harborCraft.fishAtlas = tex.image ? tex.image.width : 1;
+      if (placeholder && placeholder !== fishTex) placeholder.dispose();
+      if (window.__harborCraft) window.__harborCraft.fishAtlas = HARBOR_PACK.fish[2];
+      harborPublishAtlases();
+    }).catch((err) => {
+      console.warn('Harbor boat atlas failed', err);
     });
   }
 
