@@ -211,30 +211,31 @@ function kitIsOn() {
   return q !== '0' && q !== 'off';
 }
 
-const TUBE_SIDES = 8;
-const TUBE_SEGS = 16;
-const TUBE_R = 0.016;
+const TUBE_SIDES = 12;
+const TUBE_SEGS = 26;
+const TUBE_RINGS = TUBE_SEGS + 1;
+const EYE_N = 14;
+const ROPE_R = 0.023;
+const LAY = (Math.PI * 2) / 0.3;
+const ROPE_V = 0.2;
+const COSH_K = 1.55;
+const LOBE = 0.22;
 const tubeT = new THREE.Vector3();
 const tubeS = new THREE.Vector3();
 const tubeB = new THREE.Vector3();
 const tubeUp = new THREE.Vector3(0, 1, 0);
 const tubeAlt = new THREE.Vector3(1, 0, 0);
+const tubePrev = new THREE.Vector3();
+const ropePool = [];
+for (let i = 0; i < TUBE_RINGS; i++) ropePool.push({ x: 0, y: 0, z: 0 });
+const ropeArc = new Float32Array(TUBE_RINGS);
 
 function makeTube(material) {
-  const rings = TUBE_SEGS + 1;
   const geo = new THREE.BufferGeometry();
-  const pos = new Float32Array(rings * TUBE_SIDES * 3);
-  const nrm = new Float32Array(rings * TUBE_SIDES * 3);
-  const uv = new Float32Array(rings * TUBE_SIDES * 2);
+  const pos = new Float32Array(TUBE_RINGS * TUBE_SIDES * 3);
+  const nrm = new Float32Array(TUBE_RINGS * TUBE_SIDES * 3);
+  const uv = new Float32Array(TUBE_RINGS * TUBE_SIDES * 2);
   const idx = [];
-  for (let i = 0; i < rings; i++) {
-    const v = (i / TUBE_SEGS) * 5;
-    for (let s = 0; s < TUBE_SIDES; s++) {
-      const o = i * TUBE_SIDES + s;
-      uv[o * 2] = s / TUBE_SIDES;
-      uv[o * 2 + 1] = v + s * 0.18;
-    }
-  }
   for (let i = 0; i < TUBE_SEGS; i++) {
     for (let s = 0; s < TUBE_SIDES; s++) {
       const a = i * TUBE_SIDES + s;
@@ -249,100 +250,167 @@ function makeTube(material) {
   geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
   geo.getAttribute('normal').setUsage(THREE.DynamicDrawUsage);
   geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.getAttribute('uv').setUsage(THREE.DynamicDrawUsage);
   geo.setIndex(idx);
-  stampAKit(geo, 0.25, TILE.rope);
+  stampAKit(geo, 0.08, TILE.rope);
+  geo.getAttribute('aKit').setUsage(THREE.DynamicDrawUsage);
   const mesh = new THREE.Mesh(geo, material);
   mesh.frustumCulled = false;
   mesh.name = 'quay-line';
   return mesh;
 }
 
-function writeTube(mesh, points) {
+function writeTube(mesh, waterY) {
   const pos = mesh.geometry.getAttribute('position');
   const nrm = mesh.geometry.getAttribute('normal');
+  const uv = mesh.geometry.getAttribute('uv');
+  const ak = mesh.geometry.getAttribute('aKit');
   const pa = pos.array;
   const na = nrm.array;
-  const n = points.length;
+  const ua = uv.array;
+  const n = TUBE_RINGS;
+  ropeArc[0] = 0;
+  for (let i = 1; i < n; i++) {
+    const p = ropePool[i];
+    const q = ropePool[i - 1];
+    ropeArc[i] = ropeArc[i - 1] + Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z);
+  }
+  let framed = false;
   for (let i = 0; i < n; i++) {
-    const p = points[i];
-    const prev = points[Math.max(0, i - 1)];
-    const next = points[Math.min(n - 1, i + 1)];
+    const p = ropePool[i];
+    const prev = ropePool[Math.max(0, i - 1)];
+    const next = ropePool[Math.min(n - 1, i + 1)];
     tubeT.set(next.x - prev.x, next.y - prev.y, next.z - prev.z);
     if (tubeT.lengthSq() < 1e-8) tubeT.set(0, 1, 0);
     else tubeT.normalize();
-    const up = Math.abs(tubeT.y) > 0.92 ? tubeAlt : tubeUp;
-    tubeS.crossVectors(up, tubeT).normalize();
+    if (!framed) {
+      const up = Math.abs(tubeT.y) > 0.92 ? tubeAlt : tubeUp;
+      tubeS.crossVectors(up, tubeT);
+      if (tubeS.lengthSq() < 1e-8) tubeS.crossVectors(tubeAlt, tubeT);
+      tubeS.normalize();
+      framed = true;
+    } else {
+      const drop = tubePrev.dot(tubeT);
+      tubeS.copy(tubePrev).addScaledVector(tubeT, -drop);
+      if (tubeS.lengthSq() < 1e-8) {
+        const up = Math.abs(tubeT.y) > 0.92 ? tubeAlt : tubeUp;
+        tubeS.crossVectors(up, tubeT);
+      }
+      tubeS.normalize();
+    }
     tubeB.crossVectors(tubeT, tubeS).normalize();
+    tubePrev.copy(tubeS);
+    const height = p.y - waterY;
+    const nearWater = height <= 0.06 ? 1 : (height >= 0.55 ? 0 : 1 - (height - 0.06) / 0.49);
+    const onEye = i < EYE_N ? 0.78 : 0;
+    const wet = Math.max(onEye, nearWater);
+    const wear = 0.06;
+    const rough = -0.02 - wet * 0.7;
     for (let s = 0; s < TUBE_SIDES; s++) {
-      const ang = (s / TUBE_SIDES) * Math.PI * 2;
+      const beta = (s / TUBE_SIDES) * Math.PI * 2;
+      const ang = beta + ropeArc[i] * LAY;
       const c = Math.cos(ang);
       const sn = Math.sin(ang);
-      const o = (i * TUBE_SIDES + s) * 3;
-      pa[o] = p.x + (tubeS.x * c + tubeB.x * sn) * TUBE_R;
-      pa[o + 1] = p.y + (tubeS.y * c + tubeB.y * sn) * TUBE_R;
-      pa[o + 2] = p.z + (tubeS.z * c + tubeB.z * sn) * TUBE_R;
-      na[o] = tubeS.x * c + tubeB.x * sn;
-      na[o + 1] = tubeS.y * c + tubeB.y * sn;
-      na[o + 2] = tubeS.z * c + tubeB.z * sn;
+      const lobe = 1 + LOBE * Math.cos(3 * ang);
+      const dLobe = -LOBE * 3 * Math.sin(3 * ang);
+      let fray = 1;
+      if (i === 0) {
+        const whisk = ((s * 5) % 7) / 6;
+        fray = 0.82 + whisk * 0.55;
+      }
+      const rad = ROPE_R * lobe * fray;
+      const dRad = ROPE_R * fray * dLobe;
+      const rx = tubeS.x * c + tubeB.x * sn;
+      const ry = tubeS.y * c + tubeB.y * sn;
+      const rz = tubeS.z * c + tubeB.z * sn;
+      const ax = tubeS.x * -sn + tubeB.x * c;
+      const ay = tubeS.y * -sn + tubeB.y * c;
+      const az = tubeS.z * -sn + tubeB.z * c;
+      const vi = i * TUBE_SIDES + s;
+      const o = vi * 3;
+      pa[o] = p.x + rx * rad;
+      pa[o + 1] = p.y + ry * rad;
+      pa[o + 2] = p.z + rz * rad;
+      const nx = rx * rad - ax * dRad + ax * 0.45;
+      const ny = ry * rad - ay * dRad + ay * 0.45;
+      const nz = rz * rad - az * dRad + az * 0.45;
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      na[o] = nx / nl;
+      na[o + 1] = ny / nl;
+      na[o + 2] = nz / nl;
+      ua[vi * 2] = s / TUBE_SIDES;
+      ua[vi * 2 + 1] = ropeArc[i] / ROPE_V;
+      ak.setXYZW(vi, TILE.rope, wear, rough, 0.5);
     }
   }
   pos.needsUpdate = true;
   nrm.needsUpdate = true;
+  uv.needsUpdate = true;
+  ak.needsUpdate = true;
 }
 
-function sampleDrop(a, b, sway) {
-  const points = [];
-  const waterY = b.y;
-  for (let i = 0; i <= 16; i++) {
-    const u = i / 16;
-    const drop = Math.min(1, u / 0.2);
-    const ease = drop * drop * (3 - 2 * drop);
-    const along = u < 0.2 ? (u / 0.2) * 0.16 : 0.16 + ((u - 0.2) / 0.8) * 0.84;
-    const wobble = sway * Math.sin(Math.PI * Math.min(1, u / 0.2));
-    points.push({
-      x: a.x + (b.x - a.x) * along + wobble,
-      y: a.y + (waterY - a.y) * ease,
-      z: a.z + (b.z - a.z) * along,
-    });
+function curveMinY(a, b, sag) {
+  const cEnd = Math.cosh(COSH_K * 0.5);
+  const denom = 1 - cEnd;
+  let minY = Infinity;
+  for (let i = 0; i <= 8; i++) {
+    const u = i / 8;
+    const dip = (Math.cosh(COSH_K * (u - 0.5)) - cEnd) / denom;
+    const y = a.y + (b.y - a.y) * u - sag * dip;
+    if (y < minY) minY = y;
   }
-  return points;
+  return minY;
 }
 
-function sampleCosh(a, b, sag, sway) {
-  const points = [];
-  const k = 2.2;
-  const cEnd = Math.cosh(k * 0.5);
+function writeCatenary(i0, i1, a, b, sag, sway) {
+  const cEnd = Math.cosh(COSH_K * 0.5);
+  const denom = 1 - cEnd;
   const dx = b.x - a.x;
+  const dy = b.y - a.y;
   const dz = b.z - a.z;
   const span = Math.hypot(dx, dz) || 1;
   const px = -dz / span;
   const pz = dx / span;
-  for (let i = 0; i <= 16; i++) {
-    const u = i / 16;
-    const c = Math.cosh(k * (u - 0.5));
-    const dip = (c - cEnd) / (1 - cEnd);
+  const steps = i1 - (i0 - 1);
+  for (let i = i0; i <= i1; i++) {
+    const u = (i - (i0 - 1)) / steps;
+    const dip = (Math.cosh(COSH_K * (u - 0.5)) - cEnd) / denom;
     const wobble = sway * Math.sin(Math.PI * u);
-    points.push({
-      x: a.x + dx * u + px * wobble,
-      y: a.y + (b.y - a.y) * u - sag * dip,
-      z: a.z + dz * u + pz * wobble,
-    });
+    const p = ropePool[i];
+    p.x = a.x + dx * u + px * wobble;
+    p.y = a.y + dy * u - sag * dip;
+    p.z = a.z + dz * u + pz * wobble;
   }
-  return points;
 }
 
-function sagAbove(a, b, floorY) {
-  const span = Math.hypot(b.x - a.x, b.z - a.z);
-  let sag = Math.min(0.22, Math.max(0.05, span * 0.02));
-  const limit = Math.max(floorY, Math.min(a.y, b.y) - 0.03);
-  for (let i = 0; i < 8; i++) {
-    const pts = sampleCosh(a, b, sag, 0);
-    let minY = Infinity;
-    for (let p = 0; p < pts.length; p++) if (pts[p].y < minY) minY = pts[p].y;
-    if (minY >= limit - 1e-3) break;
-    sag *= 0.62;
+function buildLine(cleat, end, sway, waterY, slack) {
+  const cx = cleat.x + 0.074;
+  const cy = cleat.y + 0.008;
+  const cz = cleat.z;
+  const loopR = 0.056;
+  const turns = 1.05;
+  const angEnd = 0.55;
+  const ang0 = angEnd - turns * Math.PI * 2;
+  for (let j = 0; j < EYE_N; j++) {
+    const u = j / (EYE_N - 1);
+    const ang = ang0 + (angEnd - ang0) * u;
+    const flare = j === 0 ? 1.28 : 1;
+    const p = ropePool[j];
+    p.x = cx + (j === 0 ? 0.018 : 0);
+    p.y = cy + Math.cos(ang) * loopR * flare;
+    p.z = cz + Math.sin(ang) * loopR * flare;
   }
-  return Math.max(0.03, sag);
+  const a = ropePool[EYE_N - 1];
+  const span = Math.hypot(end.x - a.x, end.z - a.z);
+  let sag = slack
+    ? Math.min(0.62, Math.max(0.22, span * 0.09))
+    : Math.min(0.42, Math.max(0.14, span * 0.045));
+  const floorY = waterY + 0.02;
+  for (let i = 0; i < 6; i++) {
+    if (curveMinY(a, end, sag) >= floorY - 1e-3) break;
+    sag *= 0.7;
+  }
+  writeCatenary(EYE_N, TUBE_RINGS - 1, a, end, Math.max(0.045, sag), sway);
 }
 
 export function installQuayEdge(deps) {
@@ -436,6 +504,31 @@ vMapUv.x = (kitTile + clamp(fract(vMapUv.x), 0.02, 0.98)) * kitCell;
   const wood = atlasMaterial(0.84, 0.02, 0.22);
   const rubber = atlasMaterial(0.55, 0.08, 0.16);
   const ropeMat = atlasMaterial(0.78, 0.02, 0.2);
+  {
+    const prev = ropeMat.onBeforeCompile;
+    const prevKey = ropeMat.customProgramCacheKey;
+    ropeMat.onBeforeCompile = (shader) => {
+      if (prev) prev(shader);
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <roughnessmap_fragment>',
+          '#include <roughnessmap_fragment>\n  float ropeWet = clamp((-vKit.z - 0.05) / 0.6, 0.0, 1.0);\n  diffuseColor.rgb *= mix(1.0, 0.5, ropeWet);\n  diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.78, 0.86, 0.9), ropeWet);\n'
+        )
+        .replace(
+          '#include <metalnessmap_fragment>',
+          '#include <metalnessmap_fragment>\n  metalnessFactor = mix(metalnessFactor, 0.14, ropeWet);\n'
+        )
+        .replace(
+          '#include <emissivemap_fragment>',
+          '#include <emissivemap_fragment>\n  totalEmissiveRadiance *= mix(1.0, 0.26, ropeWet);\n'
+        );
+    };
+    ropeMat.customProgramCacheKey = function ropeWetKey() {
+      const base = prevKey ? prevKey.call(this) : '';
+      return base + '|rope-wet';
+    };
+    ropeMat.needsUpdate = true;
+  }
   const stone = atlasMaterial(0.82, 0.04, 0.34);
 
   const pileGeo = new THREE.CylinderGeometry(0.075, 0.095, 1.85, 12);
@@ -761,7 +854,8 @@ vMapUv.x = (kitTile + clamp(fract(vMapUv.x), 0.02, 0.98)) * kitCell;
       const a = { x: spec.cleat.x, y: spec.cleat.y + 0.12, z: spec.cleat.z };
       const sway = 0.04 * Math.sin(Math.PI * 2 * 0.1 * time + spec.phase);
       const end = { x: bow.x, y: WATER_Y + 0.08, z: bow.z };
-      writeTube(mesh, sampleDrop(a, end, sway));
+      buildLine(a, end, sway, WATER_Y, false);
+      writeTube(mesh, WATER_Y);
     }
     for (let i = 0; i < slack.length; i++) {
       const spec = slack[i];
@@ -775,7 +869,8 @@ vMapUv.x = (kitTile + clamp(fract(vMapUv.x), 0.02, 0.98)) * kitCell;
         z: spec.cleat.z + 1.05,
       };
       const sway = 0.04 * Math.sin(Math.PI * 2 * 0.1 * time + spec.phase);
-      writeTube(mesh, sampleDrop(a, b, sway));
+      buildLine(a, b, sway, WATER_Y, true);
+      writeTube(mesh, WATER_Y);
     }
   }
 
