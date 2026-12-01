@@ -111,73 +111,118 @@ def stamp_word(albedo, height, col, row, word, color):
         tx += tw + gap
 
 
+# Hull v is height (craft.js harborHullV): 0 keel, WL_V the resting
+# waterline, 1 the sheer. Boot top, grime and the sheer cove sit where they
+# would on a real hull at every station.
+WL_V = 0.30
+
+
 def paint_hull(albedo, height, rough, emit, u, v, spec):
     base = np.array(spec["hull"], np.float32)
     peel = noise(spec["seed"], 1.4)
     blot = noise(spec["seed"] + 3, 7.0)
-    rgb = base + peel[:, :, None] * 7.0 + blot[:, :, None] * 5.0
-    h = peel * 0.055 + blot * 0.03
-    # Boot stripe at the keel (low v). A single hairline above it is a
-    # waterline, not a hull graphic.
-    boot = smooth(np.clip((spec["boot_h"] - v) / 0.018, 0.0, 1.0))
+    broad = noise(spec["seed"] + 5, 38.0)
+    broad = broad / (broad.std() + 1e-6) * 0.22
+    # Broad, soft tonal drift and a little oil-canning, so a topside is not a
+    # flat colour card. Kept low so the gelcoat tint still reads.
+    rgb = base + peel[:, :, None] * 6.0 + blot[:, :, None] * 6.0 + broad[:, :, None] * 26.0
+    h = peel * 0.05 + blot * 0.03 + broad * 0.18
+    # Boot top: antifouling below, its top a hand's width above the waterline.
+    boot_top = WL_V + 0.035
+    boot = smooth(np.clip((boot_top - v) / 0.012, 0.0, 1.0))
     boot_rgb = np.array(spec["boot"], np.float32)
     rgb = rgb * (1.0 - boot[:, :, None]) + boot_rgb * boot[:, :, None]
     h -= boot * 0.04
-    line = np.exp(-((v - (spec["boot_h"] + 0.02)) ** 2) / 1.6e-5)
+    line = np.exp(-((v - (boot_top + 0.016)) ** 2) / 1.2e-5)
     stripe = np.array(spec["stripe"], np.float32)
     rgb = rgb * (1.0 - line[:, :, None] * 0.85) + stripe * (line[:, :, None] * 0.85)
     h -= line * 0.05
-    rub = smooth(np.clip((v - 0.93) / 0.035, 0.0, 1.0))
+    rub = smooth(np.clip((v - 0.95) / 0.03, 0.0, 1.0))
     rub_rgb = np.array(spec["rub"], np.float32)
     rgb = rgb * (1.0 - rub[:, :, None]) + rub_rgb * rub[:, :, None]
     h += rub * 0.06
     if spec["seams"] == "vertical":
         grooves = seam_band(u, (0.0, 0.5, 1.0), 2.2e-5)
-        rgb *= 1.0 - grooves[:, :, None] * 0.06
-        h -= grooves * 0.1
-    # One molded spray rail: a groove and a light shoulder. Not a plank field.
-    rail = np.exp(-((v - 0.62) ** 2) / 2.4e-5)
-    lip = np.exp(-((v - 0.648) ** 2) / 1.5e-5)
-    rgb *= 1.0 - rail[:, :, None] * 0.1
-    rgb = rgb + lip[:, :, None] * 9.0
-    h = h - rail * 0.22 + lip * 0.1
-    # Waterline grime just above the boot, and a darkened sheer edge.
-    # Both stay soft so the topside still reads as gelcoat, not a graphic.
-    grime_n = np.clip(noise(spec["seed"] + 9, 5.0) * 0.5 + 0.5, 0.0, 1.0)
-    grime = smooth(np.clip((spec["boot_h"] + 0.09 - v) / 0.09, 0.0, 1.0)) * (1.0 - boot)
-    grime = grime * (0.45 + 0.55 * grime_n)
-    dirt = np.array([88, 74, 58], np.float32)
-    rgb = rgb * (1.0 - grime[:, :, None] * 0.34) + dirt * (grime[:, :, None] * 0.34)
-    edge = smooth(np.clip((v - 0.84) / 0.12, 0.0, 1.0))
-    rgb *= 1.0 - edge[:, :, None] * 0.16
-    h = h - edge * 0.03 - grime * 0.04
+        rgb *= 1.0 - grooves[:, :, None] * 0.05
+        h -= grooves * 0.08
+    # Sheer cove: a recessed line under the rub rail, not a plank field.
+    cove = np.exp(-((v - 0.875) ** 2) / 1.4e-5)
+    lip = np.exp(-((v - 0.892) ** 2) / 1.0e-5)
+    rgb *= 1.0 - cove[:, :, None] * 0.12
+    rgb = rgb + lip[:, :, None] * 8.0
+    h = h - cove * 0.2 + lip * 0.08
+    # Waterline grime: a ragged band riding just above the boot top, heaviest
+    # at the boot and thinning upward, with a scum line where the chop sits.
+    grime_n = np.clip(noise(spec["seed"] + 9, 4.0) * 0.5 + 0.5, 0.0, 1.0)
+    grime_f = np.clip(noise(spec["seed"] + 13, 1.2) * 0.5 + 0.5, 0.0, 1.0)
+    reach = 0.06 + 0.08 * grime_n
+    grime = smooth(np.clip((boot_top + reach - v) / reach, 0.0, 1.0)) * (1.0 - boot)
+    grime = grime * (0.5 + 0.5 * grime_f)
+    scum = np.exp(-((v - (boot_top + 0.03 + 0.02 * (grime_n - 0.5))) ** 2) / 2.0e-5) * (1.0 - boot)
+    dirt = np.array([82, 76, 56], np.float32)
+    rgb = rgb * (1.0 - grime[:, :, None] * 0.6) + dirt * (grime[:, :, None] * 0.6)
+    rgb = rgb * (1.0 - scum[:, :, None] * 0.25) + np.array([70, 66, 50], np.float32) * (scum[:, :, None] * 0.25)
+    # Faint run-off streaks from the rail and scuppers.
+    rng = np.random.default_rng(spec["seed"] + 21)
+    streak = np.zeros_like(u)
+    for c in rng.random(9):
+        w = 0.004 + 0.006 * rng.random()
+        top = 0.94
+        length = 0.15 + 0.3 * rng.random()
+        band = np.exp(-((u - c) ** 2) / (w * w))
+        fall = smooth(np.clip((v - (top - length)) / length, 0.0, 1.0)) * (v < top)
+        streak += band * fall * (0.4 + 0.6 * rng.random())
+    streak = np.clip(streak, 0.0, 1.0)
+    rgb = rgb * (1.0 - streak[:, :, None] * 0.08) + np.array([120, 104, 84], np.float32) * (streak[:, :, None] * 0.08)
+    edge = smooth(np.clip((v - 0.86) / 0.1, 0.0, 1.0))
+    rgb *= 1.0 - edge[:, :, None] * 0.12
+    h = h - edge * 0.03 - grime * 0.05
     albedo[:] = np.clip(rgb, 0, 255)
     height[:] = h
-    r = spec["hull_rough"] + boot * 0.18 + rub * 0.22 + grime * 0.16 + np.abs(peel) * 0.05
+    r = spec["hull_rough"] + boot * 0.18 + rub * 0.22 + grime * 0.2 + np.abs(peel) * 0.05 + broad * 0.12
+    # Splash zone stays a touch glossier where it is wet.
+    wet = smooth(np.clip((boot_top + 0.06 - v) / 0.06, 0.0, 1.0)) * (1.0 - boot)
+    r -= wet * 0.12
     rough[:] = np.clip(r, 0.0, 1.0)
-    glow = 0.2 - boot * 0.1 - rub * 0.06 - grime * 0.06
+    glow = 0.2 - boot * 0.1 - rub * 0.06 - grime * 0.07
     emit[:] = np.clip(rgb / 255.0 * glow[:, :, None], 0, 1)
 
 
 def paint_tube(albedo, height, rough, emit, u, v, spec):
     if spec["tube"] == "hypalon":
-        base = np.array([58, 62, 68], np.float32)
+        # Tube v runs round the D-section: 0 top, 0.25 outboard, 0.5 bottom,
+        # 0.75 the flat bonded face. Grey Hypalon, not a black ring.
+        base = np.array([86, 92, 98], np.float32)
         mott = noise(spec["seed"] + 11, 3.0)
-        rgb = base + mott[:, :, None] * 16.0
-        h = mott * 0.04
+        broad = noise(spec["seed"] + 15, 30.0)
+        broad = broad / (broad.std() + 1e-6) * 0.22
+        rgb = base + mott[:, :, None] * 12.0 + broad[:, :, None] * 22.0
+        h = mott * 0.04 + broad * 0.1
         baffles = seam_band(u, (0.0, 0.25, 0.5, 0.75, 1.0), 3.5e-5)
-        rgb *= 1.0 - baffles[:, :, None] * 0.22
+        rgb *= 1.0 - baffles[:, :, None] * 0.2
         h -= baffles * 0.16
-        strake = smooth(np.clip((0.08 - np.abs(v - 0.62)) / 0.08, 0.0, 1.0))
-        pale = np.array([214, 206, 190], np.float32)
-        rgb = rgb * (1.0 - strake[:, :, None]) + pale * strake[:, :, None]
-        h += strake * 0.14
-        groove = np.exp(-((v - 0.48) ** 2) / 1.2e-4)
+        # Seam where the rubbing strake is glued on (the strake is its own mesh).
+        seam = np.exp(-((v - 0.25) ** 2) / 4.0e-5)
+        rgb *= 1.0 - seam[:, :, None] * 0.18
+        h -= seam * 0.1
+        # Grab-line patches on the upper outboard shoulder.
+        groove = np.exp(-((v - 0.12) ** 2) / 1.0e-4)
         dashes = smooth(np.clip(np.sin(u * np.pi * 18.0) * 0.5 + 0.5, 0, 1))
         grab = groove * dashes
-        rgb *= 1.0 - grab[:, :, None] * 0.45
-        h -= grab * 0.12
-        rough[:] = np.clip(0.72 + mott * 0.08 - strake * 0.18, 0, 1)
+        rgb *= 1.0 - grab[:, :, None] * 0.35
+        h -= grab * 0.1
+        # Wet band where the tube sits in the water: darker and glossy, with a
+        # ragged top edge and a pale salt line above it.
+        edge_n = noise(spec["seed"] + 19, 2.5) * 0.06
+        dv = np.abs(v - 0.5)
+        wet = smooth(np.clip((0.15 + edge_n - dv) / 0.03, 0.0, 1.0))
+        salt = np.exp(-((dv - (0.17 + edge_n)) ** 2) / 3.0e-5)
+        rgb = rgb * (1.0 - wet[:, :, None] * 0.42)
+        rgb = rgb * (1.0 - salt[:, :, None] * 0.3) + np.array([168, 166, 156], np.float32) * (salt[:, :, None] * 0.3)
+        # Slight grime on the underside of the flat face.
+        under = smooth(np.clip((v - 0.55) / 0.15, 0.0, 1.0)) * smooth(np.clip((0.82 - v) / 0.1, 0.0, 1.0))
+        rgb = rgb * (1.0 - under[:, :, None] * 0.15)
+        rough[:] = np.clip(0.7 + mott * 0.08 - wet * 0.42 + broad * 0.1, 0.05, 1)
     else:
         # Extruded rub rail: dark body, pale insert. Not an inflatable collar.
         base = np.array([48, 46, 44], np.float32)

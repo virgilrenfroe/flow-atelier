@@ -5,7 +5,8 @@ import { live } from './live.js';
 // Quay-tied modern boats and a quieter pair of fish schools.
 // Hulls are Cannon bodies on the crate Archimedes path. Sealed soles and the
 // water footprint discard stay with the meshes and water.js.
-// Painters end on the coping cleats. Nothing in this module stands in the basin.
+// Boats carry horn cleats only. Dock lines are drawn by the quay-edge rope
+// module (#55) from pose()[i].bow / .stern; nothing here draws a rope.
 // Shells sample a boat atlas per type (RIB, open tender, cabin launch).
 // Near-white cells take the gelcoat tint. Marks are original name boards only:
 // HARBOR, SIGNAL, QUAY, FENESTRA. Crate wood stays off the hulls.
@@ -19,7 +20,7 @@ export function installHarborCraft(deps) {
   } = deps;
 
   // ——— Basin craft: working boats + surface fish ———
-  // Hulls join the crate buoyancy path. Painters are visual and end on the coping.
+  // Hulls join the crate buoyancy path. Cleat points are published in pose().
   // Wave height copies the water shader's Gerstner vertical.
   const harborCraftRoot = new THREE.Group();
   harborCraftRoot.name = 'harbor-craft';
@@ -194,47 +195,91 @@ export function installHarborCraft(deps) {
     mat.customProgramCacheKey = () => 'harbor-crate-repeat-v1';
   }
 
+  // Per-type profile. The planform (beam station curve, transom, bowPow) is the
+  // same harborBeamK family water.js uses for its discard, so the footprint
+  // still matches. Silhouette comes from section, keel line, sheer and rake.
+  //   section  'round' soft bilge | 'chine' hard chine | 'deepv' RIB bottom
+  //   planing  0 rockered keel, 1 straight keel aft with the forefoot rising
+  //   stemRake forward travel of the stem per unit height above the waterline
+  //   transomRake aft travel of the transom per unit height
+  function harborProfile(spec) {
+    const p = spec.profile || {};
+    const pick = (v, d) => (v == null ? d : v);
+    return {
+      section: pick(p.section, spec.kind === 'rib' ? 'deepv' : 'chine'),
+      chineV: pick(p.chineV, spec.kind === 'rib' ? 0.42 : spec.kind === 'cabin' ? 0.46 : 0.5),
+      chineX: pick(p.chineX, 0.86),
+      chineK: pick(p.chineK, 0.32),
+      keelX: pick(p.keelX, 0.06),
+      planing: pick(p.planing, 0),
+      spring: pick(p.spring, 0.16),
+      stemRake: pick(p.stemRake, 0.3),
+      transomRake: pick(p.transomRake, 0.15),
+    };
+  }
+
   // Section in the station plane. x is half-breadth, y is height.
-  // RIB: flat bottom, hard chine, short topside under the collar.
-  // Tender and cabin: deadrise, chine, a little flare. Sheer lands on halfB
-  // so the planform still matches the water footprint.
-  function harborSection(spec, v, halfB, keelY, sheer) {
-    if (spec.kind === 'rib') {
-      const chine = 0.4;
-      if (v <= chine) {
-        const u = v / chine;
-        return {
-          x: halfB * (0.18 + 0.76 * u),
-          y: keelY + (-0.015 - keelY) * u,
-        };
-      }
-      const u = (v - chine) / (1 - chine);
+  // Sheer lands on halfB so the planform still matches the water footprint.
+  function harborSection(pr, v, halfB, keelY, sheer) {
+    if (pr.section === 'round') {
+      // Soft round bilge: no chine, the side turns into the bottom.
+      const a = v * Math.PI * 0.5;
+      const sx = Math.pow(Math.sin(a), 0.6);
       return {
-        x: halfB * (0.94 + 0.06 * u),
-        y: -0.015 + (sheer + 0.015) * u,
+        x: halfB * (pr.keelX + (1 - pr.keelX) * sx),
+        y: keelY + (sheer - keelY) * Math.pow(1 - Math.cos(a), 0.85),
       };
     }
-    const chine = spec.kind === 'cabin' ? 0.46 : 0.5;
-    const chineY = Math.min(-0.02, keelY * 0.32);
+    const chine = pr.chineV;
+    const chineY = Math.min(-0.012, keelY * pr.chineK);
     if (v <= chine) {
       const u = v / chine;
       return {
-        x: halfB * (0.06 + 0.8 * Math.pow(u, 0.92)),
-        y: keelY + (chineY - keelY) * u,
+        x: halfB * (pr.keelX + (pr.chineX - pr.keelX) * Math.pow(u, 0.92)),
+        y: keelY + (chineY - keelY) * Math.pow(u, 1.08),
       };
     }
     const u = (v - chine) / (1 - chine);
     return {
-      x: halfB * (0.86 + 0.14 * u),
-      y: chineY + (sheer - chineY) * Math.pow(u, 0.8),
+      x: halfB * (pr.chineX + (1 - pr.chineX) * Math.pow(u, 0.7)),
+      y: chineY + (sheer - chineY) * Math.pow(u, 0.85),
     };
+  }
+
+  // Shared by the hull, the sole, the foredeck and the cleat points.
+  function harborStation(spec, pr, t) {
+    let beamK;
+    const bowPow = spec.bowPow == null ? 0.8 : spec.bowPow;
+    if (t < 0.14) beamK = spec.transom * 0.82 + (0.94 - spec.transom * 0.82) * (t / 0.14);
+    else if (t < 0.56) beamK = 0.94 + 0.06 * Math.sin(((t - 0.14) / 0.42) * Math.PI);
+    else beamK = Math.max(0.04, Math.pow(1 - (t - 0.56) / 0.44, bowPow));
+    const rock = 0.52 + 0.48 * Math.sin(Math.min(t, 0.94) * Math.PI);
+    const plane = t < 0.55 ? 0.94 + 0.06 * (t / 0.55) : 1 - 0.78 * Math.pow((t - 0.55) / 0.45, 1.5);
+    const keelY = -spec.draft * (rock + (plane - rock) * pr.planing);
+    const sheer = spec.freeboard * (0.86 + spec.bowRise * Math.pow(t, 1.4) + pr.spring * Math.pow(1 - t, 2));
+    return { halfB: spec.beam * 0.5 * beamK, keelY, sheer, z: -spec.length * 0.5 + t * spec.length };
+  }
+  // Stem and transom rake. Zero at the waterline, so the water footprint holds.
+  function harborRakeZ(pr, t, y) {
+    const bow = THREE.MathUtils.smoothstep(t, 0.62, 1.0);
+    const aft = 1 - THREE.MathUtils.smoothstep(t, 0.0, 0.1);
+    return pr.stemRake * y * bow - pr.transomRake * y * aft;
+  }
+  // Hull atlas v is height, not section index: 0 keel, HARBOR_WL_V waterline,
+  // 1 sheer. Boot top, waterline grime and the sheer band land where they
+  // would on a real hull at every station.
+  const HARBOR_WL_V = 0.3;
+  function harborHullV(y, keelY, sheer) {
+    if (y <= 0) return HARBOR_WL_V * (1 - THREE.MathUtils.clamp(y / Math.min(keelY, -1e-4), 0, 1));
+    return HARBOR_WL_V + (1 - HARBOR_WL_V) * THREE.MathUtils.clamp(y / Math.max(sheer, 1e-4), 0, 1);
   }
 
   function harborHull(spec) {
     // Two strips that meet at the chine but do not share vertices, so the
     // chine stays a crease instead of a smoothed blob.
-    const S = 24;
-    const chineV = spec.kind === 'rib' ? 0.4 : spec.kind === 'cabin' ? 0.46 : 0.5;
+    const pr = harborProfile(spec);
+    const S = 28;
+    const chineV = pr.section === 'round' ? 0.5 : pr.chineV;
     const nBot = 7;
     const nTop = 6;
     const positions = [];
@@ -256,34 +301,27 @@ export function installHarborCraft(deps) {
       return positions.length / 3 - 1;
     };
 
-    const bowPow = spec.bowPow == null ? 0.8 : spec.bowPow;
     const stations = [];
     for (let i = 0; i < S; i++) {
       const t = i / (S - 1);
-      let beamK;
-      if (t < 0.14) beamK = spec.transom * 0.82 + (0.94 - spec.transom * 0.82) * (t / 0.14);
-      else if (t < 0.56) beamK = 0.94 + 0.06 * Math.sin(((t - 0.14) / 0.42) * Math.PI);
-      else beamK = Math.max(0.04, Math.pow(1 - (t - 0.56) / 0.44, bowPow));
-      const halfB = spec.beam * 0.5 * beamK;
-      const keelY = -spec.draft * (0.52 + 0.48 * Math.sin(Math.min(t, 0.94) * Math.PI));
-      const sheer = spec.freeboard * (0.86 + spec.bowRise * Math.pow(t, 1.4) + 0.16 * Math.pow(1 - t, 2));
-      const z = -spec.length * 0.5 + t * spec.length;
+      const st = harborStation(spec, pr, t);
       const sample = (v) => {
-        const s = harborSection(spec, v, halfB, keelY, sheer);
-        return { x: s.x, y: s.y, z, v };
+        const s = harborSection(pr, v, st.halfB, st.keelY, st.sheer);
+        return { x: s.x, y: s.y, z: st.z + harborRakeZ(pr, t, s.y), v: harborHullV(s.y, st.keelY, st.sheer) };
       };
       const bot = [];
       for (let j = 0; j < nBot; j++) bot.push(sample((chineV * j) / (nBot - 1)));
       const top = [];
       for (let j = 0; j < nTop; j++) top.push(sample(chineV + ((1 - chineV) * j) / (nTop - 1)));
       stations.push({ bot, top });
-      sheerS.push({ x: top[nTop - 1].x, y: top[nTop - 1].y, z });
-      sheerP.push({ x: -top[nTop - 1].x, y: top[nTop - 1].y, z });
+      const sh = top[nTop - 1];
+      sheerS.push({ x: sh.x, y: sh.y, z: sh.z, t });
+      sheerP.push({ x: -sh.x, y: sh.y, z: sh.z, t });
       if (i === 0) {
-        for (let j = nTop - 1; j >= 0; j--) sternRing.push({ x: top[j].x, y: top[j].y, z });
-        for (let j = nBot - 2; j >= 0; j--) sternRing.push({ x: bot[j].x, y: bot[j].y, z });
-        for (let j = 1; j < nBot; j++) sternRing.push({ x: -bot[j].x, y: bot[j].y, z });
-        for (let j = 1; j < nTop; j++) sternRing.push({ x: -top[j].x, y: top[j].y, z });
+        for (let j = nTop - 1; j >= 0; j--) sternRing.push({ x: top[j].x, y: top[j].y, z: top[j].z });
+        for (let j = nBot - 2; j >= 0; j--) sternRing.push({ x: bot[j].x, y: bot[j].y, z: bot[j].z });
+        for (let j = 1; j < nBot; j++) sternRing.push({ x: -bot[j].x, y: bot[j].y, z: bot[j].z });
+        for (let j = 1; j < nTop; j++) sternRing.push({ x: -top[j].x, y: top[j].y, z: top[j].z });
       }
       const ring = bot.concat(top.slice(1));
       let wlX = ring[0].x;
@@ -296,8 +334,8 @@ export function installHarborCraft(deps) {
           break;
         }
       }
-      wlS.push({ x: Math.max(wlX, 0.012), z });
-      wlP.push({ x: -Math.max(wlX, 0.012), z });
+      wlS.push({ x: Math.max(wlX, 0.012), z: st.z });
+      wlP.push({ x: -Math.max(wlX, 0.012), z: st.z });
     }
 
     const addStrip = (key) => {
@@ -329,10 +367,13 @@ export function installHarborCraft(deps) {
     const botStrip = addStrip('bot');
     const topStrip = addStrip('top');
 
+    // Stem: a short line from forefoot to the sheer, not a single point,
+    // so a raked bow reads as a stem and not a pinch.
     const bowSheer = sheerS[S - 1].y;
+    const stemBaseZ = spec.length * 0.5 + spec.length * 0.028;
+    const stemTop = { y: bowSheer, z: stemBaseZ + pr.stemRake * bowSheer };
     const stemY = bowSheer * 0.42 + (-spec.draft * 0.25);
-    const stemZ = spec.length * 0.5 + spec.length * 0.028;
-    const stemIndex = push(0, stemY, stemZ, 0.55);
+    const stemIndex = push(0, stemY, stemBaseZ + harborRakeZ(pr, 1, stemY), harborHullV(stemY, -spec.draft * 0.5, bowSheer));
     const fan = (strip) => {
       const bowRing = strip.base + (S - 1) * strip.P;
       for (let k = 0; k < strip.P - 1; k++) indices.push(stemIndex, bowRing + k, bowRing + k + 1);
@@ -345,7 +386,7 @@ export function installHarborCraft(deps) {
     geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     geo.setIndex(harborOrientShell(positions, indices));
     harborFinishGeo(geo);
-    return { geo, sheerS, sheerP, wlS, wlP, sternRing };
+    return { geo, sheerS, sheerP, wlS, wlP, sternRing, stemTop, pr };
   }
 
   // Stern is its own mesh so the front-row stencil does not share vertices
@@ -519,107 +560,6 @@ export function installHarborCraft(deps) {
     color: 0x4c545c, roughness: 0.72, metalness: 0.03,
     emissive: 0x3e3934, emissiveIntensity: 0.08,
   });
-  // Three-strand laid dock line. One tile is a turn of the lay; the tube
-  // repeats it along arc length so the braid stays the same size on every painter.
-  function harborBraidMaps() {
-    const w = 512;
-    const h = 128;
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    const img = ctx.createImageData(w, h);
-    const height = new Float32Array(w * h);
-    const dyes = [
-      [214, 176, 122],
-      [156, 108, 64],
-      [186, 142, 92],
-    ];
-    for (let y = 0; y < h; y++) {
-      const v = y / (h - 1);
-      for (let x = 0; x < w; x++) {
-        const u = x / (w - 1);
-        let rr = 62;
-        let gg = 44;
-        let bb = 28;
-        let weight = 0.22;
-        let crest = 0;
-        for (let s = 0; s < 3; s++) {
-          let center = (s / 3 + u * 1.05) % 1;
-          let dv = Math.abs(v - center);
-          if (dv > 0.5) dv = 1 - dv;
-          const ridge = Math.exp(-(dv * 6.4) * (dv * 6.4));
-          const yarn = 0.8 + 0.2 * Math.sin((u * 34 + s * 1.7) * Math.PI * 2);
-          const dye = dyes[s];
-          const wgt = ridge * ridge;
-          rr += dye[0] * wgt * yarn;
-          gg += dye[1] * wgt * yarn;
-          bb += dye[2] * wgt * yarn;
-          weight += wgt;
-          if (ridge > crest) crest = ridge;
-        }
-        const n = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
-        const spec = (n - Math.floor(n) - 0.5) * 8;
-        const o = (y * w + x) * 4;
-        img.data[o] = Math.max(0, Math.min(255, rr / weight + spec));
-        img.data[o + 1] = Math.max(0, Math.min(255, gg / weight + spec * 0.75));
-        img.data[o + 2] = Math.max(0, Math.min(255, bb / weight + spec * 0.45));
-        img.data[o + 3] = 255;
-        height[y * w + x] = crest;
-      }
-    }
-    ctx.putImageData(img, 0, 0);
-    const color = new THREE.CanvasTexture(canvas);
-    color.colorSpace = THREE.SRGBColorSpace;
-    color.wrapS = THREE.RepeatWrapping;
-    color.wrapT = THREE.RepeatWrapping;
-    color.anisotropy = 8;
-    color.needsUpdate = true;
-
-    const ncanvas = document.createElement('canvas');
-    ncanvas.width = w;
-    ncanvas.height = h;
-    const nctx = ncanvas.getContext('2d');
-    const nimg = nctx.createImageData(w, h);
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const hl = height[y * w + x];
-        const hr = height[y * w + ((x + 1) % w)];
-        const hu = height[((y + 1) % h) * w + x];
-        let nx = (hl - hr) * 3.2;
-        let ny = (hl - hu) * 3.2;
-        let nz = 1;
-        const len = Math.hypot(nx, ny, nz);
-        nx /= len;
-        ny /= len;
-        nz /= len;
-        const o = (y * w + x) * 4;
-        nimg.data[o] = (nx * 0.5 + 0.5) * 255;
-        nimg.data[o + 1] = (ny * 0.5 + 0.5) * 255;
-        nimg.data[o + 2] = (nz * 0.5 + 0.5) * 255;
-        nimg.data[o + 3] = 255;
-      }
-    }
-    nctx.putImageData(nimg, 0, 0);
-    const normal = new THREE.CanvasTexture(ncanvas);
-    normal.colorSpace = THREE.NoColorSpace;
-    normal.wrapS = THREE.RepeatWrapping;
-    normal.wrapT = THREE.RepeatWrapping;
-    normal.needsUpdate = true;
-    return { color, normal };
-  }
-  const harborBraid = harborBraidMaps();
-  const harborRopeMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: harborBraid.color,
-    normalMap: harborBraid.normal,
-    normalScale: new THREE.Vector2(1.05, 1.05),
-    roughness: 0.94,
-    metalness: 0.0,
-    emissive: 0xffe4c4,
-    emissiveMap: harborBraid.color,
-    emissiveIntensity: 0.22,
-  });
   const harborFenderMat = new THREE.MeshStandardMaterial({
     color: 0x16181c, roughness: 0.74, metalness: 0.06,
   });
@@ -633,62 +573,9 @@ export function installHarborCraft(deps) {
   const harborStbdMat = new THREE.MeshStandardMaterial({
     color: 0x3dff7a, emissive: 0x1ec85a, emissiveIntensity: 1.6, roughness: 0.35,
   });
-  // Painter gauge, metres. The modern fleet is still under 12 ft LOA
-  // (tenders 2.2–2.4, RIBs 2.6–2.9, cabins 2.8–3.6). West Marine, Orion,
-  // Anchoring.com, Better Boat, and RHADC all chart that range at 3/8 in.
+  // Dock-line gauge (3/8 in), kept here as the shared figure for the quay-edge
+  // rope module. The boats themselves draw no rope.
   const HARBOR_ROPE_D = 0.009525;
-  const HARBOR_ROPE_R = HARBOR_ROPE_D * 0.5;
-  // One turn of a three-strand lay is a handful of diameters, not a long smear.
-  const HARBOR_ROPE_LAY = HARBOR_ROPE_D * 7.5;
-  const HARBOR_ROPE_RINGS = 26;
-  const HARBOR_ROPE_RADIAL = 9;
-  // Paid-out tail past the straight berth span. A settled hull hangs this
-  // as a catenary; a wave that opens the span past it snatches the line taut.
-  const HARBOR_ROPE_SLACK = 0.006;
-
-  function harborMakeRope() {
-    const rings = HARBOR_ROPE_RINGS;
-    const radial = HARBOR_ROPE_RADIAL;
-    const positions = new Float32Array(rings * radial * 3);
-    const uvs = new Float32Array(rings * radial * 2);
-    const indices = [];
-    for (let i = 0; i < rings - 1; i++) {
-      for (let j = 0; j < radial; j++) {
-        const j2 = (j + 1) % radial;
-        const a = i * radial + j;
-        const b = i * radial + j2;
-        const c = (i + 1) * radial + j2;
-        const d = (i + 1) * radial + j;
-        indices.push(a, d, b, b, d, c);
-      }
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-    geo.setIndex(indices);
-    const mesh = new THREE.Mesh(geo, harborRopeMat);
-    mesh.name = 'painter';
-    mesh.frustumCulled = false;
-    harborCraftRoot.add(mesh);
-    return {
-      mesh,
-      positions,
-      uvs,
-      rings,
-      radial,
-      pts: Array.from({ length: rings }, () => new THREE.Vector3()),
-      rest: 0,
-      lastD: 0,
-      lastSag: 0,
-      lastTaut: false,
-    };
-  }
-  // Coping horn, same station as the BatchedMesh cleats (batch.js).
-  const QUAY_CLEAT_Y = faceTop + 0.1 + 0.09;
-  const QUAY_CLEAT_Z = SEAWALL_Z + 0.04;
-  const QUAY_CLEATS = [];
-  for (let i = 0; i < 13; i++) QUAY_CLEATS.push(-9.6 + i * 1.6);
-  const quayCleatUsed = new Set();
 
   function harborNamePlate(spec, w, h) {
     const geo = harborStampBoat(new THREE.PlaneGeometry(w, h), spec.atlasCol, 3);
@@ -697,25 +584,10 @@ export function installHarborCraft(deps) {
     return plate;
   }
 
-  function harborTakeCleat(x) {
-    let bestI = 0;
-    let bestD = Infinity;
-    for (let i = 0; i < QUAY_CLEATS.length; i++) {
-      if (quayCleatUsed.has(i)) continue;
-      const d = Math.abs(QUAY_CLEATS[i] - x);
-      if (d < bestD) {
-        bestD = d;
-        bestI = i;
-      }
-    }
-    quayCleatUsed.add(bestI);
-    return new THREE.Vector3(QUAY_CLEATS[bestI], QUAY_CLEAT_Y, QUAY_CLEAT_Z);
-  }
-
   // Closed sole on the sheer planform, plus a coaming up to the rail.
   // The sole meets the stem and the transom. Water inside that outline is
   // discarded in the basin shader, so a crest cannot draw over the sole.
-  function harborSeal(spec, sheerS, sheerP) {
+  function harborSeal(spec, sheerS, sheerP, stemZ) {
     const group = new THREE.Group();
     const positions = [];
     const uvs = [];
@@ -731,7 +603,6 @@ export function installHarborCraft(deps) {
       uvs.push(at[0], at[1]);
       return positions.length / 3 - 1;
     };
-    const stemZ = spec.length * 0.5 + spec.length * 0.028;
     const ring = [];
     for (let i = 0; i < n; i++) ring.push(sheerS[i]);
     ring.push({ x: 0, y: sheerS[n - 1].y, z: stemZ });
@@ -796,92 +667,6 @@ export function installHarborCraft(deps) {
     sole.name = 'hull-seal';
     group.add(sole);
     return group;
-  }
-
-  // Parabola is the dock-line catenary for this span. Sag is zero when the
-  // hull has pulled the ends out to the paid-out length, and grows with the
-  // spare line when the boat settles back toward the cleat.
-  function harborLayPainter(painter, a, b) {
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const dz = b.z - a.z;
-    const dist = Math.max(Math.hypot(dx, dy, dz), 1e-4);
-    if (painter.rest <= 0) painter.rest = dist + HARBOR_ROPE_SLACK;
-    const excess = Math.max(0, painter.rest - dist);
-    const horiz = Math.max(Math.hypot(dx, dz), 1e-4);
-    // Spare line hangs below the chord. The berth only opens the span by a
-    // few centimetres, so the belly is sized to read, then clamped so it
-    // stays a curve across the water and never a vertical drop.
-    const sag = Math.min(Math.sqrt(excess * dist * 1.35), horiz * 0.36);
-    const rings = painter.rings;
-    const pts = painter.pts;
-    for (let i = 0; i < rings; i++) {
-      const t = i / (rings - 1);
-      pts[i].set(
-        a.x + dx * t,
-        a.y + dy * t - sag * 4 * t * (1 - t),
-        a.z + dz * t,
-      );
-    }
-    painter.lastD = dist;
-    painter.lastSag = sag;
-    painter.lastTaut = sag < 0.04;
-
-    const radial = painter.radial;
-    const pos = painter.positions;
-    const uv = painter.uvs;
-    const radius = HARBOR_ROPE_R;
-    let tx = pts[1].x - pts[0].x;
-    let ty = pts[1].y - pts[0].y;
-    let tz = pts[1].z - pts[0].z;
-    let tl = Math.hypot(tx, ty, tz) || 1;
-    tx /= tl; ty /= tl; tz /= tl;
-    let bx = -tz;
-    let by = 0;
-    let bz = tx;
-    let bl = Math.hypot(bx, bz) || 1;
-    bx /= bl; bz /= bl;
-    let nx = by * tz - bz * ty;
-    let ny = bz * tx - bx * tz;
-    let nz = bx * ty - by * tx;
-    let arc = 0;
-    for (let i = 0; i < rings; i++) {
-      if (i > 0) {
-        const i0 = i - 1;
-        const i1 = Math.min(i + 1, rings - 1);
-        tx = pts[i1].x - pts[i0].x;
-        ty = pts[i1].y - pts[i0].y;
-        tz = pts[i1].z - pts[i0].z;
-        tl = Math.hypot(tx, ty, tz) || 1;
-        tx /= tl; ty /= tl; tz /= tl;
-        const dot = bx * tx + by * ty + bz * tz;
-        bx -= tx * dot;
-        by -= ty * dot;
-        bz -= tz * dot;
-        bl = Math.hypot(bx, by, bz) || 1;
-        bx /= bl; by /= bl; bz /= bl;
-        nx = by * tz - bz * ty;
-        ny = bz * tx - bx * tz;
-        nz = bx * ty - by * tx;
-        arc += pts[i].distanceTo(pts[i - 1]);
-      }
-      for (let j = 0; j < radial; j++) {
-        const ang = (j / radial) * Math.PI * 2;
-        const c = Math.cos(ang);
-        const s = Math.sin(ang);
-        const o = (i * radial + j) * 3;
-        pos[o] = pts[i].x + (nx * c + bx * s) * radius;
-        pos[o + 1] = pts[i].y + (ny * c + by * s) * radius;
-        pos[o + 2] = pts[i].z + (nz * c + bz * s) * radius;
-        const uo = (i * radial + j) * 2;
-        uv[uo] = arc / HARBOR_ROPE_LAY;
-        uv[uo + 1] = j / radial;
-      }
-    }
-    const geo = painter.mesh.geometry;
-    geo.attributes.position.needsUpdate = true;
-    geo.attributes.uv.needsUpdate = true;
-    geo.computeVertexNormals();
   }
 
   function harborMark(group, spec, x, y, z, ry, w, h) {
@@ -998,7 +783,10 @@ export function installHarborCraft(deps) {
     group.add(box);
   }
 
-  function harborSweptTube(samples, radius, radial, baffles) {
+  // profile(a) -> [up, out] multipliers of the radius at angle a, where a = 0 is
+  // up and a = PI/2 is outboard (the binormal). Default is a round section.
+  // UV v follows a, so v 0.25 is the outboard equator and v 0.5 the bottom.
+  function harborSweptTube(samples, radius, radial, baffles, profile) {
     const positions = [];
     const uvs = [];
     const indices = [];
@@ -1030,8 +818,13 @@ export function installHarborCraft(deps) {
       const f = frames[i];
       for (let j = 0; j <= radial; j++) {
         const a = (j / radial) * Math.PI * 2;
-        const c = Math.cos(a);
-        const s = Math.sin(a);
+        let c = Math.cos(a);
+        let s = Math.sin(a);
+        if (profile) {
+          const q = profile(a);
+          c = q[0];
+          s = q[1];
+        }
         const p = samples[i];
         positions.push(
           p.x + (f.n.x * c + f.b.x * s) * r,
@@ -1058,26 +851,84 @@ export function installHarborCraft(deps) {
     return geo;
   }
 
-  function harborRibCollar(spec, sheerS, sheerP, radius) {
-    const nest = radius * 0.2;
-    const out = radius * 0.4;
+  // D-section collar. The inboard third is flat where it bonds to the hull
+  // side; the outboard face is round. Tubes kick up at the bow and run past
+  // the transom as tapered cones, the way a RIB collar does.
+  const HARBOR_D_FLAT = -0.42;
+  function harborDProfile(a) {
+    const c = Math.cos(a);
+    const s = Math.sin(a);
+    if (s >= HARBOR_D_FLAT) return [c, s];
+    // Flat bonded face, eased into the round with a small fillet.
+    const k = (HARBOR_D_FLAT - s) / (1 + HARBOR_D_FLAT);
+    return [c * (1 - 0.06 * k), HARBOR_D_FLAT - 0.04 * k * k];
+  }
+  function harborRibCollarPath(spec, sheerS, sheerP, radius) {
+    const nest = radius * 0.32;
+    const out = radius * 0.46;
+    const n = sheerS.length;
+    const kick = (i) => {
+      const t = i / (n - 1);
+      return t > 0.72 ? radius * 0.75 * Math.pow((t - 0.72) / 0.28, 2) : 0;
+    };
+    const tail = spec.tubeTail == null ? radius * 1.5 : spec.tubeTail;
     const pts = [];
-    for (let i = 0; i < sheerP.length; i++) {
+    const p0 = sheerP[0];
+    pts.push(new THREE.Vector3(p0.x - out * 0.9, p0.y - nest + radius * 0.06, p0.z - tail));
+    for (let i = 0; i < n; i++) {
       const p = sheerP[i];
-      pts.push(new THREE.Vector3(p.x - out, p.y - nest, p.z));
+      pts.push(new THREE.Vector3(p.x - out, p.y - nest + kick(i), p.z));
     }
-    const bow = sheerS[sheerS.length - 1];
-    pts.push(new THREE.Vector3(0, bow.y - nest + radius * 0.12, bow.z + radius * 0.28));
-    for (let i = sheerS.length - 1; i >= 0; i--) {
+    const bow = sheerS[n - 1];
+    pts.push(new THREE.Vector3(0, bow.y - nest + kick(n - 1) + radius * 0.1, bow.z + radius * 0.5));
+    for (let i = n - 1; i >= 0; i--) {
       const p = sheerS[i];
-      pts.push(new THREE.Vector3(p.x + out, p.y - nest, p.z));
+      pts.push(new THREE.Vector3(p.x + out, p.y - nest + kick(i), p.z));
     }
-    const curve = new THREE.CatmullRomCurve3(pts);
-    const geo = harborSweptTube(curve.getPoints(80), radius, 14, 8);
+    const s0 = sheerS[0];
+    pts.push(new THREE.Vector3(s0.x + out * 0.9, s0.y - nest + radius * 0.06, s0.z - tail));
+    return new THREE.CatmullRomCurve3(pts, false, 'centripetal');
+  }
+  function harborRibCollar(spec, sheerS, sheerP, radius) {
+    const curve = harborRibCollarPath(spec, sheerS, sheerP, radius);
+    const group = new THREE.Group();
+    const geo = harborSweptTube(curve.getPoints(110), radius, 18, 8, harborDProfile);
     harborStampRepeat(geo, 1, 0, 5);
     const mesh = new THREE.Mesh(geo, harborBoatRole(spec.kind, 'tube'));
-    mesh.name = 'rib-tube';
-    return mesh;
+    mesh.name = 'rib-collar';
+    group.add(mesh);
+    // Rubbing strake on the outboard equator, and the tube end cones.
+    const pts = curve.getPoints(110);
+    const strake = [];
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[Math.max(0, i - 1)];
+      const b = pts[Math.min(pts.length - 1, i + 1)];
+      const tx = b.x - a.x;
+      const tz = b.z - a.z;
+      const tl = Math.hypot(tx, tz) || 1;
+      strake.push(new THREE.Vector3(
+        pts[i].x + (-tz / tl) * radius * 0.97,
+        pts[i].y - radius * 0.1,
+        pts[i].z + (tx / tl) * radius * 0.97,
+      ));
+    }
+    const sGeo = harborSweptTube(strake.slice(6, -6), radius * 0.16, 6, 0);
+    harborStampRepeat(sGeo, 2, 0, 9);
+    const sMesh = new THREE.Mesh(sGeo, harborBoatRole(spec.kind, 'trim'));
+    sMesh.name = 'rib-rubstrake';
+    group.add(sMesh);
+    const rubber = harborBoatRole(spec.kind, 'rubber');
+    for (const end of [pts[0], pts[pts.length - 1]]) {
+      const cone = new THREE.Mesh(
+        harborStampBoat(new THREE.SphereGeometry(radius * 0.62, 12, 8), 3, 2),
+        rubber,
+      );
+      cone.scale.set(1, 1, 0.8);
+      cone.position.copy(end);
+      cone.name = 'tube-cone';
+      group.add(cone);
+    }
+    return group;
   }
 
   function harborRibHardware(group, spec, sheerS, sheerP, radius) {
@@ -1090,13 +941,13 @@ export function installHarborCraft(deps) {
       for (let k = 0; k < valves.length; k++) {
         const p = side[Math.round(valves[k] * (side.length - 1))];
         const sign = p.x >= 0 ? 1 : -1;
-        const cx = p.x + sign * radius * 0.4;
-        const cy = p.y - radius * 0.2;
+        const cx = p.x + sign * radius * 0.46;
+        const cy = p.y - radius * 0.32;
         const valve = new THREE.Mesh(
           harborStampBoat(new THREE.CylinderGeometry(0.011, 0.012, 0.018, 8), 1, 2),
           metal,
         );
-        valve.position.set(cx, cy + radius + 0.008, p.z);
+        valve.position.set(cx, cy + radius + 0.004, p.z);
         valve.name = 'inflation-valve';
         group.add(valve);
       }
@@ -1104,8 +955,8 @@ export function installHarborCraft(deps) {
       for (let k = 0; k < grabs.length; k++) {
         const p = side[Math.round(grabs[k] * (side.length - 1))];
         const sign = p.x >= 0 ? 1 : -1;
-        const cx = p.x + sign * radius * 0.4;
-        const cy = p.y - radius * 0.2;
+        const cx = p.x + sign * radius * 0.46;
+        const cy = p.y - radius * 0.32;
         const handle = new THREE.Mesh(
           harborStampBoat(new THREE.TorusGeometry(0.026, 0.004, 6, 10, Math.PI), 3, 2),
           rubber,
@@ -1119,19 +970,191 @@ export function installHarborCraft(deps) {
     }
   }
 
-  function harborBoatCleat(group, x, y, z) {
-    const g = new THREE.Group();
-    g.position.set(x, y + 0.01, z);
-    g.name = 'boat-cleat';
-    const base = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.008, 0.022), harborIronMat);
-    g.add(base);
-    const post = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.016, 6), harborIronMat);
-    post.position.y = 0.01;
-    g.add(post);
-    const horn = new THREE.Mesh(new THREE.BoxGeometry(0.078, 0.008, 0.01), harborIronMat);
-    horn.position.y = 0.016;
-    g.add(horn);
-    group.add(g);
+  // Horn cleat, about 8 in (0.064 units) along the horns. Base pad, two
+  // tapered stanchions and a horn bar that thins toward both tips.
+  // Horns run fore and aft. The line belays at the waist, HARBOR_CLEAT_H up.
+  const HARBOR_CLEAT_L = 0.064;
+  const HARBOR_CLEAT_H = 0.019;
+  const harborCleatGeo = (() => {
+    const L = HARBOR_CLEAT_L;
+    const parts = [];
+    const base = new THREE.CylinderGeometry(0.011, 0.012, 0.004, 12);
+    base.scale(1, 1, (L * 0.62) / 0.024);
+    base.translate(0, 0.002, 0);
+    parts.push(base);
+    for (const z of [-L * 0.2, L * 0.2]) {
+      const post = new THREE.CylinderGeometry(0.0042, 0.0062, 0.013, 8);
+      post.translate(0, 0.0105, z);
+      parts.push(post);
+    }
+    for (const sign of [-1, 1]) {
+      const horn = new THREE.CylinderGeometry(0.0024, 0.0058, L * 0.5, 8);
+      horn.rotateX(sign * Math.PI / 2);
+      horn.translate(0, HARBOR_CLEAT_H, sign * L * 0.25);
+      parts.push(horn);
+    }
+    const positions = [];
+    const normals = [];
+    const indices = [];
+    let off = 0;
+    for (const g of parts) {
+      const gi = g.toNonIndexed();
+      gi.computeVertexNormals();
+      const pa = gi.attributes.position.array;
+      const na = gi.attributes.normal.array;
+      for (let k = 0; k < pa.length; k++) { positions.push(pa[k]); normals.push(na[k]); }
+      for (let k = 0; k < pa.length / 3; k++) indices.push(off + k);
+      off += pa.length / 3;
+      g.dispose();
+      gi.dispose();
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geo.setIndex(indices);
+    return geo;
+  })();
+  const harborCleatMat = new THREE.MeshStandardMaterial({
+    color: 0xb9c0c6, roughness: 0.3, metalness: 0.82,
+    emissive: 0x6d6a64, emissiveIntensity: 0.05,
+  });
+  function harborBoatCleat(group, p, ry) {
+    const m = new THREE.Mesh(harborCleatGeo, harborCleatMat);
+    m.position.set(p.x, p.y, p.z);
+    m.rotation.y = ry || 0;
+    m.name = 'horn-cleat';
+    group.add(m);
+    return m;
+  }
+
+  // Sheer point at fraction t, port (-1) or starboard (+1), linearly between stations.
+  function harborSheerAt(sheer, t) {
+    const n = sheer.length;
+    const f = THREE.MathUtils.clamp(t, 0, 1) * (n - 1);
+    const i = Math.min(n - 2, Math.floor(f));
+    const u = f - i;
+    const a = sheer[i];
+    const b = sheer[i + 1];
+    return { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, z: a.z + (b.z - a.z) * u };
+  }
+
+  // Foredeck / bow locker lid at the sheer, from fraction `from` to the stem,
+  // with a little crown. Returns the deck height at the centreline for z.
+  function harborForedeck(group, spec, hull, from) {
+    const S = hull.sheerS;
+    const P = hull.sheerP;
+    const crown = Math.max(0.006, spec.beam * 0.012);
+    const drop = 0.006;
+    const positions = [];
+    const uvs = [];
+    const indices = [];
+    const push = (x, y, z) => {
+      positions.push(x, y, z);
+      const tile = Math.max(spec.beam * 0.48, 0.32);
+      const lu = (x + spec.beam * 0.5) / tile;
+      const lv = (z + spec.length * 0.5) / tile;
+      const at = harborCellUV(0, 1, lu - Math.floor(lu), lv - Math.floor(lv));
+      uvs.push(at[0], at[1]);
+      return positions.length / 3 - 1;
+    };
+    const rows = [];
+    const first = harborSheerAt(S, from);
+    const startRow = { s: first, p: { x: -first.x, y: first.y, z: first.z } };
+    rows.push(startRow);
+    for (let i = 0; i < S.length; i++) if (S[i].t > from) rows.push({ s: S[i], p: P[i] });
+    const row = (r) => {
+      const y = r.s.y - drop;
+      return [push(r.p.x, y, r.p.z), push(0, y + crown, r.s.z), push(r.s.x, y, r.s.z)];
+    };
+    const ids = rows.map(row);
+    for (let i = 0; i < ids.length - 1; i++) {
+      const a = ids[i];
+      const b = ids[i + 1];
+      indices.push(a[0], b[0], a[1], a[1], b[0], b[1], a[1], b[1], a[2], a[2], b[1], b[2]);
+    }
+    const tip = push(0, hull.stemTop.y - drop + crown * 0.5, hull.stemTop.z);
+    const last = ids[ids.length - 1];
+    indices.push(last[0], tip, last[1], last[1], tip, last[2]);
+    // Aft fascia down to the sole, so the deck reads as a lid, not a sheet.
+    const fy = first.y - drop;
+    const f0 = push(-first.x, HARBOR_DECK_Y, first.z);
+    const f1 = push(first.x, HARBOR_DECK_Y, first.z);
+    const f2 = push(first.x, fy, first.z);
+    const f3 = push(0, fy + crown, first.z);
+    const f4 = push(-first.x, fy, first.z);
+    indices.push(f0, f1, f2, f0, f2, f3, f0, f3, f4);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    harborFinishGeo(geo);
+    const mesh = new THREE.Mesh(geo, harborBoatRole(spec.kind, 'deck', spec.gel, { side: THREE.DoubleSide }));
+    mesh.name = 'foredeck';
+    mesh.renderOrder = 2;
+    group.add(mesh);
+    return (z) => {
+      // Centreline deck height at z (rows are monotone in z).
+      for (let i = 0; i < rows.length - 1; i++) {
+        const a = rows[i].s;
+        const b = rows[i + 1].s;
+        if (z >= a.z && z <= b.z) {
+          const u = (z - a.z) / Math.max(b.z - a.z, 1e-5);
+          return a.y + (b.y - a.y) * u - drop + crown;
+        }
+      }
+      return rows[rows.length - 1].s.y - drop + crown;
+    };
+  }
+
+  // Where the horn cleats sit, hull-local (waterline y = 0, +Z bow, +X starboard).
+  // Attach points are the cleat waist, where a line belays.
+  //   bow           centreline foredeck cleat
+  //   stern         starboard aft quarter cleat
+  //   bowQuarter    starboard forward-shoulder (spring) cleat
+  //   sternQuarter  port aft quarter cleat (mirror of stern)
+  const HARBOR_FOREDECK_FROM = { rib: 0.8, tender: 0.78, cabin: 0.62 };
+  const harborAttachCache = new Map();
+  function harborAttachLocal(spec) {
+    if (typeof spec === 'string') spec = HARBOR_BOAT_DEFS.find((d) => d.id === spec);
+    if (!spec) return null;
+    if (harborAttachCache.has(spec.id)) return harborAttachCache.get(spec.id);
+    const hull = harborHull(spec);
+    hull.geo.dispose();
+    const out = harborAttachFromHull(spec, hull);
+    return out;
+  }
+  function harborAttachFromHull(spec, hull) {
+    const from = spec.foredeckFrom == null ? HARBOR_FOREDECK_FROM[spec.kind] : spec.foredeckFrom;
+    const S = hull.sheerS;
+    // Foredeck centreline height, same math as harborForedeck.
+    const crown = Math.max(0.006, spec.beam * 0.012);
+    const bowT = spec.kind === 'rib' ? 0.9 : 0.92;
+    const bowS = harborSheerAt(S, Math.max(bowT, from + 0.02));
+    const rail = spec.kind === 'rib' ? 0.03 : 0.016;
+    const aftT = spec.kind === 'rib' ? 0.07 : 0.06;
+    const aft = harborSheerAt(S, aftT);
+    const shoulder = harborSheerAt(S, 0.7);
+    const v = (x, y, z) => new THREE.Vector3(x, y, z);
+    const out = {
+      bow: v(0, bowS.y - 0.006 + crown + HARBOR_CLEAT_H, bowS.z),
+      stern: v(aft.x - rail, aft.y + HARBOR_CLEAT_H, aft.z),
+      bowQuarter: v(shoulder.x - rail, shoulder.y + HARBOR_CLEAT_H, shoulder.z),
+      sternQuarter: v(-(aft.x - rail), aft.y + HARBOR_CLEAT_H, aft.z),
+    };
+    harborAttachCache.set(spec.id, out);
+    return out;
+  }
+  function harborFitCleats(group, spec, hull) {
+    const at = harborAttachFromHull(spec, hull);
+    const seat = (p) => ({ x: p.x, y: p.y - HARBOR_CLEAT_H, z: p.z });
+    harborBoatCleat(group, seat(at.bow), 0);
+    harborBoatCleat(group, seat(at.stern), 0);
+    harborBoatCleat(group, seat(at.sternQuarter), 0);
+    harborBoatCleat(group, seat(at.bowQuarter), 0);
+    const port = at.bowQuarter.clone();
+    port.x = -port.x;
+    harborBoatCleat(group, seat(port), 0);
+    return at;
   }
 
   function harborScuppers(group, spec) {
@@ -1172,6 +1195,7 @@ export function installHarborCraft(deps) {
     const tubeR = spec.tube || 0.09;
     group.add(harborRibCollar(spec, hull.sheerS, hull.sheerP, tubeR));
     harborRibHardware(group, spec, hull.sheerS, hull.sheerP, tubeR);
+    harborForedeck(group, spec, hull, spec.foredeckFrom == null ? HARBOR_FOREDECK_FROM.rib : spec.foredeckFrom);
     harborBench(group, spec, deckY, -spec.length * 0.16, 0.2);
     harborConsole(group, spec, deckY, spec.length * 0.05, {
       w: spec.beam * 0.4,
@@ -1184,6 +1208,7 @@ export function installHarborCraft(deps) {
 
   function harborFitTender(group, spec, hull, deckY) {
     group.add(harborGunwaleTrim(spec, hull.sheerS, hull.sheerP));
+    harborForedeck(group, spec, hull, spec.foredeckFrom == null ? HARBOR_FOREDECK_FROM.tender : spec.foredeckFrom);
     harborBench(group, spec, deckY, -spec.length * 0.18, 0.16);
     harborBench(group, spec, deckY, spec.length * 0.14, 0.14);
     if (spec.console) {
@@ -1204,48 +1229,44 @@ export function installHarborCraft(deps) {
     if (spec.crate) harborCooler(group, spec, deckY, spec.beam * 0.12, -spec.length * 0.02, 0.14);
   }
 
-  function harborPane(group, spec, x, y, z, rx, ry, w, h) {
-    const g = new THREE.Group();
-    g.position.set(x, y, z);
-    g.rotation.set(rx, ry, 0);
-    const t = 0.008;
-    const glass = new THREE.Mesh(
-      harborStampBoat(new THREE.PlaneGeometry(Math.max(w - t * 2.4, 0.04), Math.max(h - t * 2.4, 0.04)), 0, 2),
-      harborBoatRole(spec.kind, 'glass'),
-    );
-    glass.position.z = 0.006;
-    glass.layers.enable(BLOOM_LAYER);
-    g.add(glass);
-    const metal = harborBoatRole(spec.kind, 'metal');
-    const bar = (bw, bh, px, py) => {
-      const m = new THREE.Mesh(harborStampBoat(new THREE.BoxGeometry(bw, bh, 0.014), 1, 2), metal);
-      m.position.set(px, py, 0);
-      g.add(m);
-    };
-    bar(w, t, 0, h * 0.5 - t * 0.5);
-    bar(w, t, 0, -h * 0.5 + t * 0.5);
-    bar(t, h, w * 0.5 - t * 0.5, 0);
-    bar(t, h, -w * 0.5 + t * 0.5, 0);
-    group.add(g);
-  }
-
-  function harborCabinShell(spec, cabW, cabH, cabL) {
-    const hw = cabW * 0.5;
-    const hl = cabL * 0.5;
-    const inset = cabW * 0.07;
-    const rake = Math.min(0.18, cabL * 0.14);
+  // Cabin as a loft between a deck outline and a smaller, set-back roof
+  // outline: tapered forward, raked windscreen, a pointed front on the sport
+  // cabin. Glazing is cut on the actual faces so it follows the rake.
+  //   c.L / c.W  length and width as fractions of hull length / beam
+  //   c.H        height above the sole (units)
+  //   c.cz       centre as a fraction of length
+  //   c.rakeF    windscreen set-back at the roof, fraction of cabin length
+  //   c.rakeA    aft face set-forward at the roof (negative = overhang)
+  //   c.taper    forward width / aft width
+  //   c.point    forward point beyond the front corners, fraction of cabin length
+  //   c.tumble   roof inset per side, fraction of width
+  function harborCabinRings(spec, c) {
+    const L = spec.length * c.L;
+    const W = spec.beam * c.W;
+    const hw = W * 0.5;
+    const hl = L * 0.5;
+    const cz = spec.length * c.cz;
     const bot = [
-      [-hw, 0, hl],
-      [hw, 0, hl],
-      [hw, 0, -hl],
-      [-hw, 0, -hl],
+      [0, 0, cz + hl + L * c.point],
+      [hw * c.taper, 0, cz + hl],
+      [hw, 0, cz - hl],
+      [-hw, 0, cz - hl],
+      [-hw * c.taper, 0, cz + hl],
     ];
+    const ins = 1 - c.tumble * 2;
+    const fz = cz + hl - L * c.rakeF;
+    const az = cz - hl + L * c.rakeA;
     const top = [
-      [-hw + inset, cabH, hl - rake],
-      [hw - inset, cabH, hl - rake],
-      [hw - inset, cabH, -hl + 0.02],
-      [-hw + inset, cabH, -hl + 0.02],
+      [0, c.H, fz + L * c.point * 0.55],
+      [hw * c.taper * ins, c.H, fz],
+      [hw * ins, c.H, az],
+      [-hw * ins, c.H, az],
+      [-hw * c.taper * ins, c.H, fz],
     ];
+    return { bot, top, L, W, cz };
+  }
+  function harborCabinShell(rings) {
+    const { bot, top } = rings;
     const positions = [];
     const uvs = [];
     const indices = [];
@@ -1255,77 +1276,162 @@ export function installHarborCraft(deps) {
       uvs.push(at[0], at[1]);
       return positions.length / 3 - 1;
     };
-    const quad = (a, b, c, d) => {
-      const ia = push(a, 0.02, 0.02);
-      const ib = push(b, 0.98, 0.02);
-      const ic = push(c, 0.98, 0.98);
-      const id = push(d, 0.02, 0.98);
+    const n = bot.length;
+    for (let k = 0; k < n; k++) {
+      const k2 = (k + 1) % n;
+      const ia = push(bot[k], 0.02, 0.02);
+      const ib = push(bot[k2], 0.98, 0.02);
+      const ic = push(top[k2], 0.98, 0.98);
+      const id = push(top[k], 0.02, 0.98);
       indices.push(ia, ib, ic, ia, ic, id);
-    };
-    quad(bot[0], bot[1], top[1], top[0]);
-    quad(bot[1], bot[2], top[2], top[1]);
-    quad(bot[2], bot[3], top[3], top[2]);
-    quad(bot[3], bot[0], top[0], top[3]);
+    }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     geo.setIndex(harborOrientShell(positions, indices));
     return harborFinishGeo(geo);
   }
+  // Hardtop: the roof outline grown by an overhang, thicker at the edge
+  // than a sheet, with a slight crown.
+  function harborCabinRoof(rings, over, aftOver) {
+    const top = rings.top;
+    let cx = 0;
+    let cz = 0;
+    for (const p of top) { cx += p[0]; cz += p[2]; }
+    cx /= top.length;
+    cz /= top.length;
+    const grow = top.map((p) => {
+      const dx = p[0] - cx;
+      const dz = p[2] - cz;
+      const l = Math.hypot(dx, dz) || 1;
+      const extra = dz < 0 ? aftOver : 0;
+      return [p[0] + (dx / l) * over, p[1], p[2] + (dz / l) * over - extra];
+    });
+    const t = 0.02;
+    const crown = 0.012;
+    const positions = [];
+    const uvs = [];
+    const indices = [];
+    const push = (x, y, z, lu, lv) => {
+      positions.push(x, y, z);
+      const at = harborCellUV(3, 1, lu, lv);
+      uvs.push(at[0], at[1]);
+      return positions.length / 3 - 1;
+    };
+    const y0 = top[0][1];
+    const c = push(cx, y0 + t + crown, cz, 0.5, 0.5);
+    const up = grow.map((p) => push(p[0], y0 + t, p[2], 0.5 + p[0], 0.5 + p[2] * 0.5));
+    const dn = grow.map((p) => push(p[0], y0, p[2], 0.5 + p[0], 0.5 + p[2] * 0.5));
+    const n = grow.length;
+    for (let k = 0; k < n; k++) {
+      const k2 = (k + 1) % n;
+      indices.push(c, up[k], up[k2]);
+      indices.push(dn[k], dn[k2], up[k2], dn[k], up[k2], up[k]);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(harborOrientShell(positions, indices));
+    return harborFinishGeo(geo);
+  }
+  // Glass cut into a face (bottom a→b, top d→c), proud of it by 3 mm.
+  function harborFaceGlass(out, a, b, c, d, u0, u1, v0, v1) {
+    const lerp = (p, q, t) => [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t];
+    const at = (u, v) => lerp(lerp(a, b, u), lerp(d, c, u), v);
+    const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const e2 = [d[0] - a[0], d[1] - a[1], d[2] - a[2]];
+    let nx = e1[1] * e2[2] - e1[2] * e2[1];
+    let ny = e1[2] * e2[0] - e1[0] * e2[2];
+    let nz = e1[0] * e2[1] - e1[1] * e2[0];
+    const nl = Math.hypot(nx, ny, nz) || 1;
+    nx /= nl; ny /= nl; nz /= nl;
+    // Outward: away from the cabin centre line.
+    const mid = at(0.5, 0.5);
+    if (nx * mid[0] + nz * (mid[2] - out.cz) < 0) { nx = -nx; ny = -ny; nz = -nz; }
+    const q = [at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)];
+    const base = out.positions.length / 3;
+    const uvq = [[0.04, 0.04], [0.96, 0.04], [0.96, 0.96], [0.04, 0.96]];
+    for (let k = 0; k < 4; k++) {
+      out.positions.push(q[k][0] + nx * 0.003, q[k][1] + ny * 0.003, q[k][2] + nz * 0.003);
+      const uv = harborCellUV(0, 2, uvq[k][0], uvq[k][1]);
+      out.uvs.push(uv[0], uv[1]);
+    }
+    out.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    return { n: [nx, ny, nz], at };
+  }
 
   function harborFitCabin(group, spec, hull, deckY) {
-    const cabL = spec.length * 0.42;
-    const cabW = spec.beam * 0.72;
-    const cabH = Math.min(0.55, Math.max(0.44, spec.length * 0.155));
-    const cz = spec.length * 0.04;
-    const rake = Math.min(0.18, cabL * 0.14);
+    const c = Object.assign({
+      L: 0.42, W: 0.74, H: 0.46, cz: 0.04, rakeF: 0.3, rakeA: 0.06,
+      taper: 0.72, point: 0.06, tumble: 0.06, over: 0.03, aftOver: 0.1,
+    }, spec.cabin || {});
+    const rings = harborCabinRings(spec, c);
     group.add(harborGunwaleTrim(spec, hull.sheerS, hull.sheerP));
-    const cab = new THREE.Mesh(
-      harborCabinShell(spec, cabW, cabH, cabL),
-      harborBoatRole(spec.kind, 'console', spec.gel),
-    );
-    cab.position.set(0, deckY, cz);
+    const fore = harborForedeck(group, spec, hull, spec.foredeckFrom == null ? HARBOR_FOREDECK_FROM.cabin : spec.foredeckFrom);
+    void fore;
+    const cab = new THREE.Mesh(harborCabinShell(rings), harborBoatRole(spec.kind, 'console', spec.gel));
+    cab.position.y = deckY;
+    cab.name = 'cabin';
     group.add(cab);
-    const roof = new THREE.Mesh(
-      harborStampBoat(new THREE.BoxGeometry(cabW + 0.06, 0.018, cabL + 0.14), 3, 1),
-      harborBoatRole(spec.kind, 'roof', spec.gel),
-    );
-    roof.position.set(0, deckY + cabH + 0.016, cz - 0.04);
+    const roof = new THREE.Mesh(harborCabinRoof(rings, c.over, c.aftOver), harborBoatRole(spec.kind, 'roof', spec.gel));
+    roof.position.y = deckY;
+    roof.name = 'hardtop';
     group.add(roof);
-    const wy = deckY + cabH * 0.62;
-    harborPane(group, spec, 0, wy, cz + cabL * 0.5 - rake * 0.45, -0.55, 0, cabW * 0.72, cabH * 0.38);
-    harborPane(group, spec, cabW * 0.5 + 0.006, wy, cz, 0, Math.PI / 2, cabL * 0.46, cabH * 0.32);
-    harborPane(group, spec, -cabW * 0.5 - 0.006, wy, cz, 0, -Math.PI / 2, cabL * 0.46, cabH * 0.32);
-    const brow = new THREE.Mesh(
-      harborStampBoat(new THREE.BoxGeometry(cabW * 0.9, 0.014, 0.07), 3, 1),
-      harborBoatRole(spec.kind, 'roof', spec.gel),
-    );
-    brow.position.set(0, deckY + cabH * 0.82, cz + cabL * 0.48);
-    brow.rotation.x = -0.4;
-    group.add(brow);
+    // Glazing on the real faces: two windscreen panels, a long side light, a
+    // small aft door light.
+    const glass = { positions: [], uvs: [], indices: [], cz: rings.cz };
+    const B = rings.bot;
+    const T = rings.top;
+    const face = (k) => [B[k], B[(k + 1) % 5], T[(k + 1) % 5], T[k]];
+    const [a0, b0, c0, d0] = face(0);
+    harborFaceGlass(glass, a0, b0, c0, d0, 0.1, 0.92, 0.5, 0.9);
+    const [a4, b4, c4, d4] = face(4);
+    harborFaceGlass(glass, a4, b4, c4, d4, 0.08, 0.9, 0.5, 0.9);
+    const side = [];
+    for (const k of [1, 3]) {
+      const [a, b, cc, d] = face(k);
+      side.push(harborFaceGlass(glass, a, b, cc, d, 0.08, 0.78, 0.5, 0.86));
+    }
+    const [a2, b2, c2, d2] = face(2);
+    harborFaceGlass(glass, a2, b2, c2, d2, 0.32, 0.68, 0.36, 0.88);
+    const gGeo = new THREE.BufferGeometry();
+    gGeo.setAttribute('position', new THREE.Float32BufferAttribute(glass.positions, 3));
+    gGeo.setAttribute('uv', new THREE.Float32BufferAttribute(glass.uvs, 2));
+    gGeo.setIndex(glass.indices);
+    harborFinishGeo(gGeo);
+    const gMesh = new THREE.Mesh(gGeo, harborBoatRole(spec.kind, 'glass', 0xffffff, { side: THREE.DoubleSide }));
+    gMesh.position.y = deckY;
+    gMesh.layers.enable(BLOOM_LAYER);
+    gMesh.name = 'cabin-glass';
+    group.add(gMesh);
+    // Name boards on the hull topsides, aft, where a hailing port would sit.
+    const mid = harborSheerAt(hull.sheerS, 0.3);
+    harborMark(group, spec, mid.x * 0.987 + 0.004, mid.y - 0.035, mid.z, Math.PI / 2, 0.18, 0.04);
+    harborMark(group, spec, -mid.x * 0.987 - 0.004, mid.y - 0.035, mid.z, -Math.PI / 2, 0.18, 0.04);
+    const wy = deckY + c.H + 0.04;
     const whip = new THREE.Mesh(
       harborStampBoat(new THREE.CylinderGeometry(0.003, 0.004, 0.22, 5), 1, 2),
       harborBoatRole(spec.kind, 'metal'),
     );
-    whip.position.set(cabW * 0.22, deckY + cabH + 0.12, cz - cabL * 0.18);
+    whip.position.set(rings.W * 0.22, wy + 0.1, rings.cz - rings.L * 0.25);
     group.add(whip);
-    harborMark(group, spec, cabW * 0.5 + 0.01, deckY + cabH * 0.22, cz - cabL * 0.08, Math.PI / 2, 0.16, 0.04);
-    harborMark(group, spec, -cabW * 0.5 - 0.01, deckY + cabH * 0.22, cz - cabL * 0.08, -Math.PI / 2, 0.16, 0.04);
-    harborBench(group, spec, deckY, -spec.length * 0.24, 0.3);
-    const port = new THREE.Mesh(new THREE.SphereGeometry(0.012, 8, 6), harborPortMat);
-    port.position.set(-cabW * 0.46, wy, cz + cabL * 0.42);
+    // Nav lights on the hardtop edge, red to port and green to starboard.
+    const fwd = T[1];
+    const port = new THREE.Mesh(new THREE.SphereGeometry(0.011, 8, 6), harborPortMat);
+    port.position.set(-fwd[0] - c.over * 0.5, deckY + c.H + 0.012, fwd[2]);
     port.layers.enable(BLOOM_LAYER);
     group.add(port);
-    const stbd = new THREE.Mesh(new THREE.SphereGeometry(0.012, 8, 6), harborStbdMat);
-    stbd.position.set(cabW * 0.46, wy, cz + cabL * 0.42);
+    const stbd = new THREE.Mesh(new THREE.SphereGeometry(0.011, 8, 6), harborStbdMat);
+    stbd.position.set(fwd[0] + c.over * 0.5, deckY + c.H + 0.012, fwd[2]);
     stbd.layers.enable(BLOOM_LAYER);
     group.add(stbd);
     const lamp = new THREE.PointLight(0xffc48a, 0.55, 2.4, 2);
-    lamp.position.set(0, deckY + cabH * 0.45, cz);
+    lamp.position.set(0, deckY + c.H * 0.45, rings.cz);
     group.add(lamp);
+    harborBench(group, spec, deckY, rings.cz - rings.L * 0.5 - spec.length * 0.1, 0.26);
     harborOutboard(group, spec);
     harborScuppers(group, spec);
-    if (spec.crate) harborCooler(group, spec, deckY, -spec.beam * 0.16, -spec.length * 0.22, 0.14);
+    if (spec.crate) harborCooler(group, spec, deckY, -spec.beam * 0.16, -spec.length * 0.36, 0.13);
   }
 
   function harborAddBoat(spec) {
@@ -1338,83 +1444,90 @@ export function installHarborCraft(deps) {
     shell.name = 'hull-shell';
     group.add(shell);
     group.add(harborTransomMesh(spec, hull.sternRing));
-    group.add(harborSeal(spec, hull.sheerS, hull.sheerP));
+    group.add(harborSeal(spec, hull.sheerS, hull.sheerP, hull.stemTop.z));
 
     const deckY = HARBOR_DECK_Y;
     if (spec.kind === 'rib') harborFitRib(group, spec, hull, deckY);
     else if (spec.kind === 'tender') harborFitTender(group, spec, hull, deckY);
     else harborFitCabin(group, spec, hull, deckY);
 
-    // Alongside mooring: bow and stern painters to coping cleats.
-    // The quayward gunwale is local ±X, never a pile in the basin.
-    const quaySign = Math.sin(spec.yaw) >= 0 ? 1 : -1;
-    const tubeR = spec.kind === 'rib' ? (spec.tube || 0.09) : 0;
-    const gunnelX = quaySign * (spec.beam * 0.5 + tubeR * 0.55);
-    const gunnelY = spec.kind === 'rib' ? spec.freeboard * 0.9 + tubeR * 0.85 : spec.freeboard * 0.82;
-    const painters = [-0.42, 0.4].map((along) => {
-      const local = new THREE.Vector3(gunnelX, gunnelY, spec.length * along);
-      harborBoatCleat(group, local.x, local.y, local.z);
-      const worldX = spec.x + Math.sin(spec.yaw) * local.z + Math.cos(spec.yaw) * local.x;
-      const rope = harborMakeRope();
-      return { local, cleat: harborTakeCleat(worldX), rope };
-    });
+    // Horn cleats at the bow, both stern quarters and both shoulders. The
+    // quay-edge rope module reads pose()[i].bow / .stern and draws the lines.
+    const attach = harborFitCleats(group, spec, hull);
 
     group.position.set(spec.x, WATER_Y, spec.z);
     group.rotation.y = spec.yaw;
     harborCraftRoot.add(group);
     return {
-      spec, group, painters,
+      spec, group, attach,
       phase: spec.x * 0.37 + spec.z * 0.11,
     };
   }
 
-  // Alongside, off the coping, so the painter runs across the water to the cleat.
-  // Lengths stay in scene units (a door is ~0.60, so 1 unit ≈ 3.3 m). These LOAs
-  // are already ~7–12 m harbor boats. Fittings below are in those same units,
-  // not copied from a metre drawing.
+  // Alongside, off the coping. Lengths stay in scene units (a door is ~0.60,
+  // so 1 unit ≈ 3.3 m): these are ~7–12 m harbor boats, and the lengths are
+  // right against the quay crates. Beams are now real length/beam ratios for
+  // that size: about 2.8–3.2 for the hulls, ~2.4–2.5 for a RIB over its tubes.
+  // Each type has its own section, keel line, sheer and rake (harborProfile).
   const berthZ = (beam) => 8.05 + beam * 0.5;
   const HARBOR_BOAT_DEFS = [
     {
+      // Round-bilge harbor tender, tiller outboard, springy sheer, near-plumb stem.
       id: 'harbor-tender', kind: 'tender', mark: 'HARBOR', atlasCol: 0,
-      x: -8.2, z: berthZ(1.0), yaw: Math.PI / 2,
-      length: 2.2, beam: 1.0, draft: 0.13, freeboard: 0.22,
-      bilge: 0.55, transom: 0.94, bowRise: 0.1, bowPow: 0.5,
-      gel: 0xe4dcd0, clear: 1.4,
+      x: -8.2, z: berthZ(0.78), yaw: Math.PI / 2,
+      length: 2.2, beam: 0.78, draft: 0.12, freeboard: 0.21,
+      bilge: 0.55, transom: 0.82, bowRise: 0.16, bowPow: 0.62,
+      gel: 0xe4dcd0, clear: 1.3,
+      profile: { section: 'round', keelX: 0.08, spring: 0.3, stemRake: 0.14, transomRake: 0.1, planing: 0 },
     },
     {
+      // Deep-V RIB: straight planing keel aft, raked stem, D-section tubes.
       id: 'quay-rib', kind: 'rib', mark: 'QUAY', atlasCol: 2,
-      x: -5.15, z: berthZ(1.24), yaw: -Math.PI / 2,
-      length: 2.9, beam: 1.24, draft: 0.14, freeboard: 0.15,
-      bilge: 0.7, transom: 0.98, bowRise: 0.05, bowPow: 0.42,
-      gel: 0xd4a15a, tube: 0.09, clear: 1.7,
+      x: -5.15, z: berthZ(0.9), yaw: -Math.PI / 2,
+      length: 2.9, beam: 0.9, draft: 0.15, freeboard: 0.15,
+      bilge: 0.7, transom: 0.98, bowRise: 0.05, bowPow: 0.46,
+      gel: 0xd4a15a, tube: 0.1, clear: 1.6,
+      profile: { section: 'deepv', chineV: 0.5, chineX: 0.92, chineK: 0.12, keelX: 0.03, planing: 1, spring: 0.04, stemRake: 0.55, transomRake: 0.22 },
     },
     {
+      // Centre-console tender: hard chine, modest V, raked stem, flat sheer.
       id: 'fenestra-tender', kind: 'tender', mark: 'FENESTRA', atlasCol: 3,
-      x: -2.0, z: berthZ(1.06), yaw: Math.PI / 2,
-      length: 2.4, beam: 1.06, draft: 0.13, freeboard: 0.23,
-      bilge: 0.52, transom: 0.94, bowRise: 0.1, bowPow: 0.48,
-      gel: 0xc8bfb6, clear: 1.5, console: true, crate: true,
+      x: -2.0, z: berthZ(0.84), yaw: Math.PI / 2,
+      length: 2.4, beam: 0.84, draft: 0.12, freeboard: 0.22,
+      bilge: 0.52, transom: 0.92, bowRise: 0.14, bowPow: 0.56,
+      gel: 0xc8bfb6, clear: 1.4, console: true, crate: true,
+      profile: { section: 'chine', chineV: 0.46, chineX: 0.82, chineK: 0.28, keelX: 0.04, planing: 0.8, spring: 0.08, stemRake: 0.42, transomRake: 0.18 },
     },
     {
+      // Pilothouse launch: fuller sections, near-plumb stem, upright wheelhouse
+      // with a short raked screen and a hardtop that overhangs the cockpit.
       id: 'harbor-cabin', kind: 'cabin', mark: 'HARBOR', atlasCol: 0,
-      x: 1.55, z: berthZ(1.38), yaw: -Math.PI / 2,
-      length: 3.6, beam: 1.38, draft: 0.18, freeboard: 0.28,
-      bilge: 0.58, transom: 0.9, bowRise: 0.12, bowPow: 0.55,
-      gel: 0xe7e0d4, clear: 2.05,
+      x: 1.55, z: berthZ(1.14), yaw: -Math.PI / 2,
+      length: 3.6, beam: 1.14, draft: 0.18, freeboard: 0.28,
+      bilge: 0.58, transom: 0.86, bowRise: 0.16, bowPow: 0.66,
+      gel: 0xe7e0d4, clear: 1.9, foredeckFrom: 0.6,
+      profile: { section: 'chine', chineV: 0.4, chineX: 0.8, chineK: 0.45, keelX: 0.1, planing: 0.35, spring: 0.2, stemRake: 0.12, transomRake: 0.06 },
+      cabin: { L: 0.36, W: 0.8, H: 0.5, cz: -0.04, rakeF: 0.14, rakeA: -0.06, taper: 0.86, point: 0.0, tumble: 0.05, over: 0.035, aftOver: 0.16 },
     },
     {
+      // Sport RIB: lower, flatter sheer, long tube cones past the transom.
       id: 'signal-rib', kind: 'rib', mark: 'SIGNAL', atlasCol: 1,
-      x: 5.2, z: berthZ(1.16), yaw: Math.PI / 2,
-      length: 2.6, beam: 1.16, draft: 0.13, freeboard: 0.14,
-      bilge: 0.68, transom: 0.97, bowRise: 0.05, bowPow: 0.44,
-      gel: 0xc4b5a6, tube: 0.082, clear: 1.55,
+      x: 5.2, z: berthZ(0.84), yaw: Math.PI / 2,
+      length: 2.6, beam: 0.84, draft: 0.13, freeboard: 0.13,
+      bilge: 0.68, transom: 0.99, bowRise: 0.04, bowPow: 0.4,
+      gel: 0xc4b5a6, tube: 0.088, tubeTail: 0.2, clear: 1.45,
+      profile: { section: 'deepv', chineV: 0.46, chineX: 0.94, chineK: 0.1, keelX: 0.05, planing: 1, spring: 0.02, stemRake: 0.6, transomRake: 0.25 },
     },
     {
+      // Sport cabin: strongly raked stem and screen, pointed swept cabin,
+      // sheer that falls aft, hardtop reaching back over the cockpit.
       id: 'quay-cabin', kind: 'cabin', mark: 'QUAY', atlasCol: 2,
-      x: 8.45, z: berthZ(1.22), yaw: -Math.PI / 2,
-      length: 2.8, beam: 1.22, draft: 0.16, freeboard: 0.26,
-      bilge: 0.55, transom: 0.92, bowRise: 0.1, bowPow: 0.52,
-      gel: 0xd7a45e, clear: 1.7, crate: true,
+      x: 8.45, z: berthZ(0.96), yaw: -Math.PI / 2,
+      length: 2.8, beam: 0.96, draft: 0.16, freeboard: 0.26,
+      bilge: 0.55, transom: 0.94, bowRise: 0.2, bowPow: 0.5,
+      gel: 0xd7a45e, clear: 1.6, crate: true, foredeckFrom: 0.62,
+      profile: { section: 'chine', chineV: 0.44, chineX: 0.86, chineK: 0.22, keelX: 0.04, planing: 0.9, spring: 0.02, stemRake: 0.7, transomRake: 0.2 },
+      cabin: { L: 0.44, W: 0.8, H: 0.38, cz: 0.1, rakeF: 0.45, rakeA: 0.1, taper: 0.6, point: 0.14, tumble: 0.07, over: 0.02, aftOver: 0.22 },
     },
   ];
 
@@ -1635,7 +1748,7 @@ export function installHarborCraft(deps) {
     const boatStems = { rib: 'modern-rib', tender: 'modern-tender', cabin: 'modern-cabin' };
     Object.keys(boatStems).forEach((kind) => {
       const stem = boatStems[kind];
-      const q = '?boat=3';
+      const q = '?boat=4';
       Promise.all([
         atlasLoader.loadAsync(new URL(stem + '-atlas.png' + q, atlasBase).href),
         atlasLoader.loadAsync(new URL(stem + '-normal.png' + q, atlasBase).href),
@@ -1730,12 +1843,6 @@ export function installHarborCraft(deps) {
         harborHullExtU[i].value.set(spec.length * 0.5, spec.beam * 0.5, spec.transom, 0.034);
         harborHullBowU[i].value = spec.bowPow == null ? 0.8 : spec.bowPow;
       }
-      for (let p = 0; p < boat.painters.length; p++) {
-        const painter = boat.painters[p];
-        harborA.copy(painter.local).applyMatrix4(boat.group.matrixWorld);
-        harborB.copy(painter.cleat);
-        harborLayPainter(painter.rope, harborA, harborB);
-      }
     }
   }
 
@@ -1759,7 +1866,8 @@ export function installHarborCraft(deps) {
         shape: new CANNON.Box(new CANNON.Vec3(hx, hy, hz)),
         position: new CANNON.Vec3(spec.x, centerY, spec.z),
         linearDamping: 0.22,
-        angularDamping: 0.72,
+        // Loose enough that a hull rolls and settles on its own.
+        angularDamping: 0.35,
         allowSleep: true,
       });
       body.quaternion.setFromEuler(0, spec.yaw, 0);
@@ -1836,6 +1944,18 @@ export function installHarborCraft(deps) {
     harborFishMesh.instanceMatrix.needsUpdate = true;
   }
 
+  // Local cleat point -> world, from the hull's current matrix. Falls back to
+  // the hull origin + 0.08 (the quay module's own fallback) if anything is off.
+  function harborAttachWorld(b, local) {
+    b.group.updateWorldMatrix(true, false);
+    const w = local.clone().applyMatrix4(b.group.matrixWorld);
+    if (Number.isFinite(w.x) && Number.isFinite(w.y) && Number.isFinite(w.z)) return w;
+    b.group.getWorldPosition(w);
+    if (!Number.isFinite(w.x)) w.set(b.spec.x, WATER_Y, b.spec.z);
+    w.y += 0.08;
+    return w;
+  }
+
   harborFloatCraft();
   updateHarborCraft(freezeMotion ? 1.25 : 0);
   window.__harborCraft = {
@@ -1844,7 +1964,11 @@ export function installHarborCraft(deps) {
     schools: 2,
     waterPosts: 0,
     moor: 'quay-coping',
-    rope: 'braid',
+    // Boats carry cleats only; the dock lines belong to the quay-edge module.
+    rope: 'quay-edge',
+    cleats: 'horn',
+    ropeD: HARBOR_ROPE_D,
+    harborAttachLocal,
     finish: harborAtlasPx.rib && harborAtlasPx.tender && harborAtlasPx.cabin ? 'boat-atlas' : 'boat-atlas-pending',
     atlases: { rib: harborAtlasPx.rib, tender: harborAtlasPx.tender, cabin: harborAtlasPx.cabin },
     marks: harborBoats.map((b) => b.spec.mark),
@@ -1877,23 +2001,14 @@ export function installHarborCraft(deps) {
           mass: e ? +e.mass.toFixed(1) : 0,
           floatable: !!(e && e.floatable),
           inBasin: !!(e && crateInBasinXZ(e.body.position)),
-          cleats: b.painters.map((p) => {
-            harborA.copy(p.local).applyMatrix4(b.group.matrixWorld);
-            return {
-              x: +p.cleat.x.toFixed(2),
-              y: +p.cleat.y.toFixed(2),
-              z: +p.cleat.z.toFixed(2),
-              d: +p.rope.lastD.toFixed(3),
-              rest: +p.rope.rest.toFixed(3),
-              sag: +p.rope.lastSag.toFixed(3),
-              taut: p.rope.lastTaut,
-              from: {
-                x: +harborA.x.toFixed(2),
-                y: +harborA.y.toFixed(2),
-                z: +harborA.z.toFixed(2),
-              },
-            };
-          }),
+          // Cleat contract with the quay-edge rope module (#55): world-space,
+          // recomputed from the current hull pose on every call, never NaN.
+          bow: harborAttachWorld(b, b.attach.bow),
+          stern: harborAttachWorld(b, b.attach.stern),
+          bowQuarter: harborAttachWorld(b, b.attach.bowQuarter),
+          sternQuarter: harborAttachWorld(b, b.attach.sternQuarter),
+          bowLocal: b.attach.bow.clone(),
+          sternLocal: b.attach.stern.clone(),
         };
       });
     },
@@ -1932,11 +2047,11 @@ export function installHarborCraft(deps) {
       camera.position.set(-0.6, 10.4, 19.2);
       controls.target.set(0.3, 0.0, 8.2);
     } else if (mode === 'moor') {
-      // Along the berth, so painters read across the water to the coping.
+      // Along the berth, so the quay lines read across the water to the coping.
       camera.position.set(-12.6, 2.6, 12.4);
       controls.target.set(-2.2, 0.2, 7.4);
     } else if (mode === 'painter') {
-      // East cabin, quayward painter, and coping cleat. Pulled back so a
+      // East cabin, quayward line, and coping cleat. Pulled back so a
       // 3/8 in line still has the hull beside it for scale.
       camera.position.set(11.0, 1.85, 6.15);
       controls.target.set(8.55, 0.32, 7.55);
@@ -1976,5 +2091,5 @@ export function installHarborCraft(deps) {
   };
   if (params.has('frame')) window.__frameHarborBasin(params.get('frame'));
 
-  return { update: updateHarborCraft };
+  return { update: updateHarborCraft, harborAttachLocal };
 }
