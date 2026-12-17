@@ -49,6 +49,8 @@ export function installBasinClutter(deps) {
   const basinHidePoints = [];
   let basinIronMat = null;
   const basinBatches = [];
+  const edgeHardware = [];
+  const EDGE_HARDWARE = { cleat: 1, ring: 1, 'fender-sausage': 1, 'fender-block': 1 };
 
   function basinCanvasTex(paint, wrap) {
     const canvas = document.createElement('canvas');
@@ -284,6 +286,7 @@ export function installBasinClutter(deps) {
       const id = batch.addInstance(geometryIds[geoSlot.get(entry.geo)]);
       batch.setMatrixAt(id, entry.matrix);
       batch.setColorAt(id, entry.color);
+      if (EDGE_HARDWARE[entry.kind]) edgeHardware.push({ batch, id });
     }
     basinPrepTex(batch._matricesTexture);
     basinPrepTex(batch._indirectTexture);
@@ -611,6 +614,12 @@ export function installBasinClutter(deps) {
       piles: pileCenters.map((p) => ({ x: p.x, z: p.z })),
       measure: basinMeasure,
       measureResult: null,
+      setEdgeHardwareVisible(show) {
+        const vis = !!show;
+        for (let i = 0; i < edgeHardware.length; i++) {
+          edgeHardware[i].batch.setVisibleAt(edgeHardware[i].id, vis);
+        }
+      },
     };
   } catch (err) {
     console.error('Harbor BatchedMesh clutter failed', err);

@@ -21,12 +21,21 @@ export const DESKTOP_BUDGETS = {
   weed: 12,
   pit: 12,
   planter: 10,
+  piling: 16,
+  moor: 8,
+  cleat: 8,
+  fender: 10,
+  plank: 24,
+  foam: 16,
 };
 
 export const PHONE_BUDGETS = {};
 for (const key of Object.keys(DESKTOP_BUDGETS)) {
   PHONE_BUDGETS[key] = Math.max(1, Math.round(DESKTOP_BUDGETS[key] * PHONE_RATIO));
 }
+// Quay-edge stations stay a full set of 6 on phone. The loop above is unchanged.
+PHONE_BUDGETS.moor = 6;
+PHONE_BUDGETS.cleat = 6;
 
 export const BUDGETS = {
   desktop: DESKTOP_BUDGETS,
