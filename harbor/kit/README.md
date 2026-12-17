@@ -56,7 +56,7 @@ The harbor has no shadow map yet. The flag is only on large items so a later lig
 
 `harbor/kit/budgets.js` is the only table. Phone caps are 45% of desktop. `resolveProfile()` is phone when the viewport is under 720px or the pointer is coarse. `takeBudget(items, keyOf, profile, used)` keeps earlier items. Put heroes first. Pass the same `used` object to share one cap across meshes.
 
-Current keys: `crate`, `can`, `hydrant`, `bench`, `drain` (manhole, inlet, grate), `pole` (quay posts; the four signal poles stay as a set), `iron` (bollard row), plus the smaller clutter kinds.
+Current keys: `crate`, `can`, `hydrant`, `bench`, `drain` (manhole, inlet, grate), `pole` (quay posts; the four signal poles stay as a set), `iron` (bollard row), `window` (façade glass, sill, lintel, and room card share one cap), `tank`, `hvac`, `vent`, plus the smaller clutter kinds.
 
 ## Night probe
 

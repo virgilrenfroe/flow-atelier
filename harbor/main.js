@@ -17,6 +17,7 @@ import { mountSignalHolo } from '../noctuary/i0x-signal-holo.js';
 import { mountStreetWalker } from '../noctuary/street-walker.js';
 import { mountStreetClutter } from '../noctuary/street-clutter.js';
 import { installHarborKit } from './kit/install.js';
+import { createFacadeTextures, installHarborFacades } from './facades.js';
 import { layoutAlong } from '../noctuary/prop-wear-geom.mjs';
 import {
   makeContactMesh, makeRig, onWear2, setWear2, varyMatrix, varyPoint, wear2On, wearUniform,
@@ -687,6 +688,7 @@ function facadeSheathPlaceholder() {
 }
 const sheathCircuitPlaceholder = facadeSheathPlaceholder();
 const sheathGrowthPlaceholder = facadeSheathPlaceholder();
+const facadeTex = createFacadeTextures();
 
 const buildingMat = new THREE.ShaderMaterial({
   uniforms: {
@@ -715,6 +717,9 @@ const buildingMat = new THREE.ShaderMaterial({
     uSheathCircuit: { value: sheathCircuitPlaceholder },
     uSheathGrowth: { value: sheathGrowthPlaceholder },
     uSheathOn: { value: 0.0 },
+    uBrickMap: { value: facadeTex.brick },
+    uBrickNorm: { value: facadeTex.brickNorm },
+    uCurtain: { value: facadeTex.curtain },
   },
   vertexShader: /* glsl */`
     varying vec3 vColor;
@@ -793,6 +798,9 @@ const buildingMat = new THREE.ShaderMaterial({
     uniform sampler2D uSheathCircuit;
     uniform sampler2D uSheathGrowth;
     uniform float uSheathOn;
+    uniform sampler2D uBrickMap;
+    uniform sampler2D uBrickNorm;
+    uniform sampler2D uCurtain;
 
     // Ground-floor shop pane break mask. Rows: 4 faces × 16 cell slots.
     // Slot = floor(along / cellW) + 8. Face +X 0, −X 1, +Z 2, −Z 3.
@@ -978,6 +986,41 @@ const buildingMat = new THREE.ShaderMaterial({
       return mix(dark, litTex, mix(0.18, 1.0, glowAmt));
     }
 
+    vec3 facadeTint(float tid) {
+      vec3 t = vec3(1.00, 0.74, 0.42);
+      t = mix(t, vec3(0.96, 0.52, 0.26), step(0.5, tid));
+      t = mix(t, vec3(0.86, 0.74, 0.52), step(1.5, tid));
+      t = mix(t, vec3(0.52, 0.68, 0.98), step(2.5, tid));
+      return t;
+    }
+
+    vec4 facadeWindowStyle(float id, float story, float face, float col) {
+      float lit = 0.0;
+      for (int k = 0; k < 3; k++) {
+        float src = col - float(k);
+        float hs = hash(vec2(id * 4.0 + face, story * 19.0 + src));
+        float lenH = hash(vec2(id * 4.0 + face + 2.3, story * 19.0 + src + 5.0));
+        float runLen = 1.0 + floor(lenH * 3.0);
+        lit = max(lit, step(0.905, hs) * step(float(k) + 0.001, runLen));
+      }
+      float tintId = min(floor(hash(vec2(id * 4.0 + face + 4.1, story * 19.0 + col + 11.0)) * 4.0), 3.0);
+      float curtainId = min(floor(hash(vec2(id * 4.0 + face + 6.7, story * 19.0 + col + 23.0)) * 4.0), 3.0);
+      float bright = 0.62 + 0.38 * hash(vec2(id * 4.0 + face + 8.9, story * 19.0 + col + 37.0));
+      return vec4(lit, tintId, curtainId, bright);
+    }
+
+    vec3 facadeWindowTexel(float curtainId, float lit, float tid, float bright, vec2 pane) {
+      vec2 cuv = vec2(
+        (clamp(curtainId, 0.0, 3.0) + clamp(pane.x, 0.02, 0.98)) / 4.0,
+        clamp(pane.y, 0.02, 0.98)
+      );
+      vec4 cloth = texture2D(uCurtain, cuv);
+      vec3 tint = facadeTint(tid);
+      vec3 room = mix(vec3(0.007, 0.008, 0.011), tint * (0.45 + 0.7 * bright), lit);
+      vec3 draped = cloth.rgb * tint * mix(0.04, 0.4 + 0.6 * bright, lit);
+      return mix(room, draped, clamp(cloth.a, 0.0, 1.0));
+    }
+
     void main(){
       vec3 N = normalize(vNormalW);
       vec3 Ln = normalize(vLocalNormal);
@@ -1019,6 +1062,20 @@ const buildingMat = new THREE.ShaderMaterial({
       wallCol += vec3(0.008, 0.009, 0.011) * (blotch - 0.42) * isVert;
       // Slightly cooler shadow side — reads as matte concrete, not plastic
       wallCol = mix(wallCol, wallCol * vec3(0.92, 0.94, 1.02), (1.0 - ndl) * 0.35 * isVert);
+      // Brick texture + normal. Linear albedo is in the map (no sRGB decode):
+      // faces ~0.20–0.30. Dark timber is procedural, ~0.10. Alpha is mortar.
+      // Repeat is scaled up so a course is still a few pixels from the street.
+      // One repeat is 8 bricks by 16 courses.
+      vec2 brickUv = concUV / vec2(1.20, 0.72);
+      vec4 brickTex = texture2D(uBrickMap, brickUv);
+      float boards = fract(concUV.x / 0.11);
+      float timberSeam = smoothstep(0.0, 0.10, boards) * smoothstep(0.0, 0.10, 1.0 - boards);
+      float timberGrain = noise(vec2(concUV.x * 48.0, concUV.y * 5.5));
+      vec3 timberAlbedo = vec3(0.118, 0.086, 0.058) * (0.72 + 0.40 * timberGrain) * mix(0.42, 1.0, timberSeam);
+      float timberPick = step(0.74, hash(vec2(vId + 0.2, 6.5)));
+      timberPick = max(timberPick, step(vScale.y, 2.55) * step(0.55, hash(vec2(vId, 2.2))));
+      vec3 albedoM = mix(brickTex.rgb, timberAlbedo, timberPick);
+      float courseN = mix(brickTex.a, timberSeam, timberPick);
       // Cell size CONSTANT in metres (2026-09-26).
       // cellW/cellH that vary with height bend vertical mullions into curves.
       // Same square pitch every floor. Shop atlas is floor index 0 only —
@@ -1045,6 +1102,14 @@ const buildingMat = new THREE.ShaderMaterial({
         D = vec3(0.0, 0.0, -sz);
         faceAlong = lpM.x;
       }
+      vec3 brickNm = texture2D(uBrickNorm, brickUv).xyz * 2.0 - 1.0;
+      float timberEdge = min(boards, 1.0 - boards);
+      float timberSide = boards < 0.5 ? -1.0 : 1.0;
+      vec3 timberNm = normalize(vec3(timberSide * (1.0 - smoothstep(0.0, 0.12, timberEdge)) * 1.5, 0.0, 1.0));
+      vec3 nMap = mix(brickNm, timberNm, timberPick);
+      nMap.xy *= 2.05;
+      vec3 Np = normalize(T * nMap.x + B * nMap.y + N * nMap.z);
+      Np = normalize(mix(N, Np, isVert));
 
       float facadeU = faceAlong;
       float facadeV = lpM.y;
@@ -1136,7 +1201,7 @@ const buildingMat = new THREE.ShaderMaterial({
       vec4 growth = texture2D(uSheathGrowth, sheathUv);
       // Atlas is already night-valued. Cap only stops a stray highlight
       // so leaflet veins, moss tips, and shelf zones still separate.
-      vec3 moss = min(growth.rgb, vec3(0.24, 0.26, 0.20));
+      vec3 moss = min(growth.rgb * 1.35, vec3(0.32, 0.36, 0.26));
       // Steep cover so a mip-blurred edge stays moss and a real opening stays open.
       float cover = smoothstep(0.04, 0.30, growth.a);
       // Binary openings — a soft shoulder was a bright circuit haze.
@@ -1165,13 +1230,20 @@ const buildingMat = new THREE.ShaderMaterial({
       // Atlas traces are hot in the PNG; pull them into a night glint before mix.
       vec3 circuitNight = mix(circuit.rgb * 0.72, circuit.rgb * vec3(0.42, 0.55, 0.55), circuit.a);
       vec3 under = mix(circuitNight, traceCol, max(pcb, circuit.a));
-      vec3 sheathCol = mix(under, moss, cover);
+      // Growth stays the surface. Brick courses are a contrast on the moss,
+      // not a second coat that replaces it. Circuit stays in the openings.
+      vec3 grown = moss * mix(0.62, 1.22, courseN);
+      vec3 brickLin = albedoM * (0.5 + 0.4 * ndl);
+      grown = mix(grown, mix(grown, brickLin, 0.65), 0.2);
+      vec3 sheathCol = mix(under, grown, cover);
       // Subtle night glint on whatever trace is actually uncovered.
       float exposed = max(pcb, circuit.a) * (1.0 - cover);
       sheathCol += traceCol * exposed * 0.16;
       sheathCol = mix(sheathCol, sheathCol * vec3(0.90, 0.94, 1.03), (1.0 - ndl) * 0.22);
       float sheathGate = step(0.5, uSheathOn) * isVert;
       vec3 faceCol = mix(wallCol, sheathCol, sheathGate);
+      float relief = clamp(dot(Np, normalize(vec3(0.35, 0.9, 0.2))), 0.0, 1.0);
+      faceCol *= mix(1.0, 0.9 + 0.22 * relief, isVert);
       // Unsheathed mullion (roof fallback / failed atlas) stays the old dark bar.
       vec3 mullionPlain = mix(wallCol * 0.42, vColor * 0.08 + vec3(0.012, 0.013, 0.018), 0.55);
       // Frame stays darker than the pier. The glint is re-added so a trace
@@ -1202,6 +1274,20 @@ const buildingMat = new THREE.ShaderMaterial({
       float shiftWave = 0.5 + 0.5 * sin(uTime * 0.12 + h0 * 12.0 + vId);
       float litLive = mix(lit, mix(lit, 1.0 - lit, shiftWave), shiftGate * uLive);
       float glow = litLive * flicker;
+      float faceIsXWin = step(abs(Ln.z), abs(Ln.x));
+      float faceKey = mix(
+        mix(3.0, 2.0, step(0.0, Ln.z)),
+        mix(1.0, 0.0, step(0.0, Ln.x)),
+        faceIsXWin
+      );
+      float colId = floor(faceAlong / cellW);
+      vec4 wStyle = facadeWindowStyle(vId, floorIndex, faceKey, colId);
+      float wLit = wStyle.x;
+      float wTint = wStyle.y;
+      float wCurtain = wStyle.z;
+      float wBright = wStyle.w;
+      float upstairs = step(0.5, floorIndex) * isVert;
+      glow = mix(glow, wLit * wBright, upstairs);
 
       // Interior mapping when in pane
       vec3 interior = body;
@@ -1272,6 +1358,12 @@ const buildingMat = new THREE.ShaderMaterial({
           }
         }
 
+        if (upstairs > 0.5) {
+          vec3 grade = facadeTint(wTint);
+          interior = mix(interior, interior * grade, 0.15 + 0.5 * wLit);
+          interior += grade * wLit * wBright * 0.07;
+        }
+
         // Glass: Fresnel at grazing. Atlas path keeps head-on almost pure fenestra
         // (no ray-box warp to hide) so rooms stay sharp and rectilinear.
         vec3 V = normalize(cameraPosition - vWorldPos);
@@ -1308,6 +1400,14 @@ const buildingMat = new THREE.ShaderMaterial({
           float a = sgn.a * signBand * 0.88;
           body = mix(body, sgn.rgb, a);
           body += sgn.rgb * a * 0.18;
+        }
+        if (upstairs > 0.5) {
+          vec3 texel = facadeWindowTexel(wCurtain, wLit, wTint, wBright, pane);
+          vec3 Vfar = normalize(cameraPosition - vWorldPos);
+          float fr = pow(1.0 - max(dot(N, Vfar), 0.0), 5.0);
+          vec3 farCol = mix(texel, texel * 0.70 + vec3(0.07, 0.09, 0.13), fr * 0.7);
+          float farWin = smoothstep(8.0, 15.0, length(cameraPosition - vWorldPos));
+          body = mix(body, farCol, farWin);
         }
       }
 
@@ -1383,6 +1483,43 @@ const buildingMat = new THREE.ShaderMaterial({
 
       float rim = pow(1.0 - max(dot(N, normalize(cameraPosition - vWorldPos)), 0.0), 2.8);
       body += vec3(0.28, 0.24, 0.48) * rim * 0.08 * isVert * (1.0 - max(inPane, inGlass));
+
+      // Grime under sills and from the roofline, a wet band on the bottom
+      // half-metre of the visible wall, and a cheap crease AO. The shop
+      // entry (sill, lintel, stile, glass) is left as it was.
+      float wallOnly = (1.0 - clamp(max(inPane, inGlass), 0.0, 1.0)) * isVert;
+      wallOnly *= (1.0 - clamp(shopEntry, 0.0, 1.0));
+      wallOnly *= (1.0 - clamp(sillBand, 0.0, 1.0));
+      wallOnly *= (1.0 - clamp(inLintel, 0.0, 1.0));
+      wallOnly *= (1.0 - clamp(inStile, 0.0, 1.0));
+      float sillAbove = (floor((lpM.y - 0.055 * cellH) / cellH) + 1.0) * cellH + 0.055 * cellH;
+      float drop = sillAbove - lpM.y;
+      float drip = smoothstep(0.48, 0.74, noise(vec2(facadeU * 18.0, vId * 0.13)));
+      float stain = 1.0 - smoothstep(0.0, 0.5, drop);
+      float sillGrime = max(drip, stain * 0.85) * (1.0 - smoothstep(0.0, 1.15, drop));
+      sillGrime *= step(0.55, sillAbove);
+      float roofDrop = vScale.y - lpM.y;
+      float roofColN = smoothstep(0.32, 0.66, noise(vec2(facadeU * 7.5, 2.2 + vId * 0.03)));
+      float roofGrime = roofColN * (1.0 - smoothstep(0.0, 2.1, roofDrop));
+      body *= mix(1.0, 0.28, wallOnly * clamp(max(sillGrime, roofGrime), 0.0, 1.0));
+      // Sidewalk tread is y 0.085. 0.5 m ≈ 0.104, so the wet gloss ends at 0.189.
+      float wet = (1.0 - smoothstep(0.15, 0.195, lpM.y)) * wallOnly;
+      body = mix(body, body * vec3(0.16, 0.26, 0.34), wet);
+      vec3 Vwet = normalize(cameraPosition - vWorldPos);
+      vec3 Lwet = normalize(vec3(0.35, 0.9, 0.2));
+      float wetSpec = pow(max(dot(reflect(-Vwet, Np), Lwet), 0.0), 24.0);
+      float wetBroad = pow(max(dot(reflect(-Vwet, Np), Lwet), 0.0), 5.0);
+      float wetF = pow(1.0 - max(dot(Np, Vwet), 0.0), 3.0);
+      body += vec3(0.36, 0.40, 0.44) * wetSpec * wet;
+      body += vec3(0.07, 0.08, 0.09) * wetBroad * wet;
+      body += vec3(0.12, 0.15, 0.18) * wetF * wet;
+      float cornerAo = smoothstep(0.36, 0.02, edgeDistM);
+      float roofAo = smoothstep(0.22, 0.0, vScale.y - lpM.y);
+      float baseAo = smoothstep(0.18, 0.0, lpM.y);
+      float seamDist = min(fract(lpM.y / cellH), 1.0 - fract(lpM.y / cellH + 1e-4));
+      float seamAo = 1.0 - smoothstep(0.0, 0.05, seamDist);
+      float ao = 1.0 - 0.40 * cornerAo - 0.26 * roofAo - 0.16 * baseAo - 0.10 * seamAo;
+      body *= mix(1.0, clamp(ao, 0.52, 1.0), wallOnly);
 
       float dist = length(vWorldPos - cameraPosition);
       float fog = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist * 12.0);
@@ -2048,6 +2185,15 @@ window.__harborBuildings = (() => {
   }
   return list;
 })();
+
+installHarborFacades({
+  scene,
+  camera,
+  buildings: harborBoxes,
+  fogColor: buildingMat.uniforms.uFogColor,
+  fogDensity: buildingMat.uniforms.uFogDensity,
+  curtain: facadeTex.curtain,
+});
 
 // ——— Rooftop strand lights (2–4 flat roofs, visible from the Harbor orbit) ———
 // Café bulbs on a sagging cable. Emissive bulbs + one warm pool per roof —
@@ -4584,6 +4730,7 @@ function tick() {
   // Quay physics props (cannon-es) — skip under RM / ?still=1
   if (typeof physStep === 'function') physStep();
   if (window.__harborKit) window.__harborKit.update();
+  if (window.__harborFacades) window.__harborFacades.update();
 
   if (!(citizen && (citizen.walking() || citizen.touring()))) controls.update();
   harborPost.renderFrame();
