@@ -13,3 +13,11 @@ Click **Song** (or `A`) to unlock audio. SVG export with `E`.
 **Cityscape** ([cityscape.html](cityscape.html)) is the Noctuary night quay — a separate three.js page, not a particle mode. From Flow home, open the **Cityscape** chip (or press `C`). Press `H` (or open `?hud=1`) for Play / Your song; those drive the window lights from the same corridor track (`demo-assets/audio/corridor-song.mp3`). Listen mode stays on the field: `?mode=listen`.
 
 Live quay: https://flow-atelier.up.railway.app/cityscape.html
+
+## Credits
+
+See [ATTRIBUTION.md](ATTRIBUTION.md) for textures and audio.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
